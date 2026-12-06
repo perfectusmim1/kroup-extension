@@ -86,6 +86,14 @@
           <span class="nav-label">Doğrulayıcı</span>
         </button>
 
+        <button class="nav-item" data-tab="mail">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="nav-icon">
+            <rect x="2" y="4" width="20" height="16" rx="2"></rect>
+            <polyline points="22 6 12 13 2 6"></polyline>
+          </svg>
+          <span class="nav-label">Mail</span>
+        </button>
+
         <button class="nav-item" data-tab="music">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="nav-icon">
             <path d="M9 18V5l12-2v13"></path>
@@ -906,6 +914,120 @@
                 <div class="yt-confirm-actions" style="margin-top:14px;">
                   <button type="button" id="totp-edit-cancel" class="btn btn-secondary btn-small">İptal</button>
                   <button type="button" id="totp-edit-save" class="btn btn-primary btn-small">Kaydet</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel" id="panel-mail">
+          <div class="mail-shell">
+            <div class="mail-topbar">
+              <div class="sound-filter-tabs" role="tablist">
+                <button type="button" class="sound-filter-btn active" id="mail-mode-codes" data-mode="codes">Kodlar</button>
+                <button type="button" class="sound-filter-btn" id="mail-mode-all" data-mode="all">Tüm Postalar</button>
+              </div>
+              <div class="mail-top-actions">
+                <button type="button" class="mail-icon-btn" id="mail-refresh-btn" title="Yenile">
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="23 4 23 10 17 10"></polyline>
+                    <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+                  </svg>
+                </button>
+                <button type="button" class="btn btn-secondary btn-small" id="mail-accounts-btn">Hesaplar</button>
+              </div>
+            </div>
+
+            <div class="mail-controls-row">
+              <div class="custom-select mail-account-select" data-id="mail-account-filter">
+                <button type="button" class="custom-select-trigger">
+                  <span>Tüm Hesaplar</span>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="6 9 12 15 18 9"></polyline>
+                  </svg>
+                </button>
+                <div class="custom-select-options" id="mail-account-options">
+                  <div class="custom-option active" data-value="all">Tüm Hesaplar</div>
+                </div>
+                <input type="hidden" id="mail-account-filter" value="all">
+              </div>
+
+              <div class="totp-search-wrap">
+                <svg class="totp-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="11" cy="11" r="8"></circle>
+                  <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                </svg>
+                <input id="mail-search" class="text-input totp-search-input" placeholder="Gönderen, konu veya kod ara...">
+              </div>
+            </div>
+
+            <div class="yt-error-msg" id="mail-error" hidden></div>
+
+            <div class="mail-cards-list" id="mail-list">
+              <div class="yt-cache-empty">Yükleniyor...</div>
+            </div>
+
+            <div class="yt-confirm-overlay" id="mail-accounts-modal" hidden>
+              <div class="mail-modal-dialog">
+                <div class="totp-edit-head">
+                  <span class="yt-confirm-title" style="margin:0;">Gmail Hesapları</span>
+                  <button type="button" class="chat-settings-close" id="mail-accounts-close" title="Kapat">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
+                      <line x1="18" y1="6" x2="6" y2="18"></line>
+                      <line x1="6" y1="6" x2="18" y2="18"></line>
+                    </svg>
+                  </button>
+                </div>
+
+                <div class="mail-accounts-list" id="mail-accounts-list"></div>
+
+                <div class="mail-oauth-box">
+                  <div class="control-item">
+                    <label for="mail-oauth-client-id">OAuth Client ID (Okunmuş Postalar İçin)</label>
+                    <input id="mail-oauth-client-id" class="text-input textarea-mono" placeholder="...apps.googleusercontent.com">
+                  </div>
+                  <div class="control-item">
+                    <label for="mail-oauth-client-secret">Client Secret (Opsiyonel)</label>
+                    <input id="mail-oauth-client-secret" type="password" class="text-input textarea-mono" placeholder="Kalıcı oturum için opsiyonel">
+                  </div>
+                  <div class="control-item">
+                    <label>Yönlendirme URI</label>
+                    <div class="totp-inline-field">
+                      <input id="mail-oauth-redirect" class="text-input textarea-mono" readonly>
+                      <button type="button" class="btn btn-secondary btn-small totp-mini-btn" id="mail-copy-redirect">Kopyala</button>
+                    </div>
+                  </div>
+                  <div class="mail-oauth-actions">
+                    <button type="button" class="btn btn-secondary btn-small" id="mail-open-gmail-btn">Gmail'i Aç</button>
+                    <button type="button" class="btn btn-primary btn-small" id="mail-oauth-connect-btn">
+                      <span>Gmail Hesabı Bağla</span>
+                      <div class="loader-spinner" hidden></div>
+                    </button>
+                  </div>
+                  <div class="yt-error-msg" id="mail-oauth-error" hidden></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="yt-confirm-overlay" id="mail-detail-modal" hidden>
+              <div class="mail-modal-dialog mail-detail-dialog">
+                <div class="totp-edit-head">
+                  <span class="yt-confirm-title" id="mail-detail-subject" style="margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:340px;"></span>
+                  <button type="button" class="chat-settings-close" id="mail-detail-close" title="Kapat">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
+                      <line x1="18" y1="6" x2="6" y2="18"></line>
+                      <line x1="6" y1="6" x2="18" y2="18"></line>
+                    </svg>
+                  </button>
+                </div>
+                <div class="mail-detail-meta" id="mail-detail-meta"></div>
+                <div class="mail-detail-code-bar" id="mail-detail-code-bar" hidden>
+                  <span class="totp-code" id="mail-detail-code"></span>
+                  <button type="button" class="btn btn-primary btn-small" id="mail-detail-copy-code">Kodu Kopyala</button>
+                </div>
+                <div class="mail-detail-body" id="mail-detail-body"></div>
+                <div class="yt-confirm-actions" style="margin-top:12px;">
+                  <button type="button" class="btn btn-secondary btn-small" id="mail-detail-open">Gmail'de Aç</button>
                 </div>
               </div>
             </div>

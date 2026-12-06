@@ -336,12 +336,42 @@ async function setupDeclarativeNetRequestRules() {
           urlFilter: "google.",
           resourceTypes: ["main_frame"]
         }
+      },
+      {
+        id: 5,
+        priority: 1,
+        action: {
+          type: "modifyHeaders",
+          requestHeaders: [
+            { header: "origin", operation: "remove" }
+          ]
+        },
+        condition: {
+          initiatorDomains: [chrome.runtime.id],
+          urlFilter: "||accounts.google.com/ListAccounts",
+          resourceTypes: ["xmlhttprequest"]
+        }
+      },
+      {
+        id: 6,
+        priority: 1,
+        action: {
+          type: "modifyHeaders",
+          requestHeaders: [
+            { header: "origin", operation: "remove" }
+          ]
+        },
+        condition: {
+          initiatorDomains: [chrome.runtime.id],
+          urlFilter: "||mail.google.com/",
+          resourceTypes: ["xmlhttprequest"]
+        }
       }
     ];
 
     try {
       await chrome.declarativeNetRequest.updateDynamicRules({
-        removeRuleIds: [1, 2, 3, 4],
+        removeRuleIds: [1, 2, 3, 4, 5, 6],
         addRules: rules
       });
       console.log("DeclarativeNetRequest rules set successfully.");
@@ -499,6 +529,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .then((cues) => sendResponse({ success: true, cues }))
       .catch((err) => sendResponse({ success: false, error: err.message || "Video sesinden altyazı üretilemedi." }));
     return true;
+  } else if (message.action === "mail-fetch") {
+    handleMailFetch(!!message.forceRefresh)
+      .then((res) => sendResponse(Object.assign({ success: true }, res)))
+      .catch((err) => sendResponse({ success: false, error: err.message || "Postalar alınamadı." }));
+    return true;
+  } else if (message.action === "mail-oauth-connect") {
+    handleMailOAuthConnect(message.clientId, message.clientSecret)
+      .then((account) => sendResponse({ success: true, account }))
+      .catch((err) => sendResponse({ success: false, error: err.message || "Gmail hesabı bağlanamadı." }));
+    return true;
+  } else if (message.action === "mail-oauth-disconnect") {
+    handleMailOAuthDisconnect(message.email)
+      .then(() => sendResponse({ success: true }))
+      .catch((err) => sendResponse({ success: false, error: err.message || "Hesap kaldırılamadı." }));
+    return true;
+  } else if (message.action === "mail-get-redirect-uri") {
+    const uri = (chrome.identity && chrome.identity.getRedirectURL) ? chrome.identity.getRedirectURL() : "";
+    sendResponse({ success: true, redirectUri: uri });
+    return false;
   }
 });
 
@@ -1769,4 +1818,848 @@ async function handleXVideoAudioFallback(mp4Url, targetLang) {
     }
   }
   throw lastError || new Error("Video sesinden altyazı üretilemedi.");
+}
+
+// ==========================================
+// MAİL & DOĞRULAMA KODU MOTORU
+// (Tarayıcı oturumu + opsiyonel OAuth 2.0 Gmail API)
+// ==========================================
+const MAIL_CACHE_TTL_MS = 20000;
+const MAIL_MAX_SLOTS = 6;
+let mailMemoryCache = null;
+let mailMemoryCacheAt = 0;
+let mailInflightPromise = null;
+const mailIkCache = new Map();
+
+function mailDecodeEntities(str) {
+  if (!str) return "";
+  return String(str)
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;|&#39;/gi, "'");
+}
+
+function mailHtmlToText(input) {
+  if (!input) return "";
+  let s = String(input);
+  s = s
+    .replace(/<head[\s\S]*?<\/head>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(?:p|div|li|tr|h[1-6]|section|article|header|footer|blockquote)>/gi, "\n")
+    .replace(/<[^>]+>/g, " ");
+  s = mailDecodeEntities(s)
+    .replace(/[\u200B-\u200D\uFEFF\u00AD]/g, "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[ \t\f\v]+/g, " ")
+    .replace(/ *\n */g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return s;
+}
+
+function extractVerificationCode(subject, bodyText, snippet) {
+  const cleanSubj = mailHtmlToText(subject || "");
+  const cleanBody = mailHtmlToText(bodyText || "");
+  const cleanSnip = mailHtmlToText(snippet || "");
+  const combined = [cleanSubj, cleanBody, cleanSnip].filter(Boolean).join("\n");
+  if (!combined) return null;
+
+  // URL ve e-posta adreslerini maskele ki icindeki kimlik/numaralar kod sanilmasin
+  const maskedSubj = cleanSubj
+    .replace(/https?:\/\/[^\s<>"')]+/gi, " ")
+    .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, " ");
+  const maskedBody = [cleanBody, cleanSnip]
+    .filter(Boolean)
+    .join("\n")
+    .replace(/https?:\/\/[^\s<>"')]+/gi, " ")
+    .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, " ");
+  const maskedAll = [maskedSubj, maskedBody].filter(Boolean).join("\n");
+
+  const contextRe = /(do[gğ]rulama|onay\s*kod|g[uü]venlik\s*kod|tek\s*kullan[ıi]ml[ıi]k|giri[sş]\s*kod|oturum\s*kod|kimlik\s*do[gğ]rulama|[sş]ifre\s*s[ıi]f[ıi]rlama|aktivasyon\s*kod|parola\s*kod|kodu\s*(?:gir|kullan)|2\s*a[sş]amal[ıi]|verification|verify\s+(?:your|email|account|login)|security\s*code|login\s*code|sign[- ]?in\s*code|one[- ]?time|passcode|\botp\b|\b2fa\b|\bmfa\b|auth(?:entication)?\s*code|confirmation\s*code|confirm\s+your|pin\s*code|access\s*code|reset\s*code|activation\s*code|your\s*code\s*is|use\s*(?:this|the)?\s*code|enter\s*(?:this|the)?\s*code|steam\s*guard)/i;
+  const hasContext = contextRe.test(maskedAll);
+
+  const candidates = [];
+  const addCandidate = (rawCode, textRef, matchIndex, matchLen, baseScore, isAlpha) => {
+    const raw = String(rawCode || "").trim();
+    if (!raw) return;
+    const normalized = raw.replace(/[\s-]+/g, "").toUpperCase();
+    if (normalized.length < 4 || normalized.length > 8) return;
+
+    if (isAlpha) {
+      if (/[a-z]/.test(rawCode)) return;
+      if (!/[A-Z]/.test(normalized) || !/[0-9]/.test(normalized)) return;
+      if (/^(SHA|UTF|TLS|SSL|AES|RSA|RGB|HEX|H\d|\d+PX|\d+KB|\d+MB)$/i.test(normalized)) return;
+    } else if (!/^\d{4,8}$/.test(normalized)) {
+      return;
+    }
+
+    const before = textRef.slice(Math.max(0, matchIndex - 28), matchIndex);
+    const after = textRef.slice(matchIndex + matchLen, Math.min(textRef.length, matchIndex + matchLen + 28));
+
+    // Tarih, saat, para, telefon, CSS hex kalintisi elemesi
+    if (/^\d+[./:]/.test(after) || /[./:]\d+$/.test(before)) return;
+    if (/^[$,€£₺¥%]\s*$/.test(before.slice(-3)) || /^\s*(?:TL|TRY|USD|EUR|GBP|%)\b/i.test(after)) return;
+    if (/#$/.test(before) && /^[0-9a-f]{6}$/i.test(normalized) && !/kod|code|#|otp|pin/i.test(before)) return;
+    if (/(\+\d{1,3}|\b(?:tel|phone|fax|sipariş|order|fatura|invoice|ticket|kargo|tracking|zip|postal)\b)[:#\s-]*$/i.test(before)) return;
+    if (/\b(?:indirim|kupon|hediye|kampanya|promo|coupon|discount|voucher|referral)\b/i.test(before)) return;
+
+    // 4 haneli yil elemesi (1990..2035)
+    if (/^\d{4}$/.test(normalized)) {
+      const yr = parseInt(normalized, 10);
+      if (yr >= 1990 && yr <= 2035) {
+        const nearYearCtx = /(©|copyright|all rights|tüm hakları|ocak|şubat|mart|nisan|mayıs|haziran|temmuz|ağustos|eylül|ekim|kasım|aralık|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i.test(before + " " + after);
+        if (nearYearCtx || baseScore < 70) return;
+      }
+    }
+
+    let score = baseScore;
+    if (/^\d{6}$/.test(normalized)) score += 18;
+    else if (/^\d{4,5}$/.test(normalized) || /^\d{7,8}$/.test(normalized)) score += 8;
+    if (/(?:^|\n)[ \t]*$/.test(before) && /^[ \t]*(?:\n|$)/.test(after)) score += 20;
+    if (/(?:kod|code|otp|pin|passcode|guard)\s*(?:is|ise|:|#|-)?\s*$/i.test(before)) score += 15;
+
+    candidates.push({
+      code: normalized,
+      display: /^\d{6}$/.test(normalized) ? `${normalized.slice(0, 3)} ${normalized.slice(3)}` : normalized,
+      score
+    });
+  };
+
+  // 1) Google G-XXXXXX formati ve acik anahtar kelime oncesindeki sayisal kod
+  const googleGRe = /\bG-(\d{6})\b/g;
+  for (const m of maskedAll.matchAll(googleGRe)) {
+    addCandidate(m[1], maskedAll, m.index, m[0].length, hasContext ? 92 : 70, false);
+  }
+
+  const labeledNumRe = /(?:verification|verify|security|login|sign[- ]?in|confirmation|confirm|auth(?:entication)?|one[- ]?time|access|reset|activation|passcode|otp|2fa|mfa|pin|do[gğ]rulama|onay|g[uü]venlik|giri[sş]|oturum|aktivasyon|tek\s+kullan[ıi]ml[ıi]k)\s*(?:code|kodu|kodunuz|kod|key|numaras[ıi])?\s*(?:is|ise|are|:|#|-|\s){1,4}(?:G-)?(\d{4,8}|\d{3}[\s-]\d{3}|\d{4}[\s-]\d{4})\b/gi;
+  for (const m of maskedAll.matchAll(labeledNumRe)) {
+    const codeStr = m[1];
+    const offset = m.index + m[0].lastIndexOf(codeStr);
+    addCandidate(codeStr, maskedAll, offset, codeStr.length, 85, false);
+  }
+
+  // 1b) HTML tablo/span kutucuklarina bolunmus kodlar (orn: "4 8 2 9 1 0")
+  if (hasContext) {
+    const spacedDigitsRe = /(?:^|[\s:>])((?:\d[ \t]+){3,7}\d)(?=$|[\s<.,;!?])/g;
+    for (const m of maskedAll.matchAll(spacedDigitsRe)) {
+      const codeStr = m[1];
+      const offset = m.index + m[0].indexOf(codeStr);
+      addCandidate(codeStr, maskedAll, offset, codeStr.length, 74, false);
+    }
+  }
+
+  // 2) Genel "code / kodu / kodunuz:" etiketi
+  const genericNumRe = /(?:code|kodu|kodunuz)\s*(?:is|ise|:|#|-|\s){1,3}(\d{4,8}|\d{3}[\s-]\d{3}|\d{4}[\s-]\d{4})\b/gi;
+  for (const m of maskedAll.matchAll(genericNumRe)) {
+    const codeStr = m[1];
+    const offset = m.index + m[0].lastIndexOf(codeStr);
+    addCandidate(codeStr, maskedAll, offset, codeStr.length, 76, false);
+  }
+
+  // 3) Alfanumerik etiketli kod (Steam Guard, vb.) - yalnizca dogrulama baglaminda
+  if (hasContext) {
+    const alphaRe = /(?:verification\s*code|security\s*code|steam\s*guard\s*code|passcode|otp|do[gğ]rulama\s*kodu|onay\s*kodu|giri[sş]\s*kodu|code|kodu|kodunuz)(?:[^\n:#]{0,36}?[:#]\s*|\s+(?:is|ise|:|#|-)?\s*)([A-Z0-9]{5,8})\b/gi;
+    for (const m of maskedAll.matchAll(alphaRe)) {
+      const codeStr = m[1];
+      const offset = m.index + m[0].lastIndexOf(codeStr);
+      addCandidate(codeStr, maskedAll, offset, codeStr.length, 72, true);
+    }
+  }
+
+  // 4) Konu satiri icindeki izole sayi (baglam varsa)
+  if (hasContext && maskedSubj) {
+    const subjNumRe = /\b(\d{4,8}|\d{3}[\s-]\d{3}|\d{4}[\s-]\d{4})\b/g;
+    for (const m of maskedSubj.matchAll(subjNumRe)) {
+      addCandidate(m[1], maskedSubj, m.index, m[1].length, 68, false);
+    }
+  }
+
+  // 5) Kendi satirinda izole sayi (HTML kutusundaki buyuk kod)
+  if (hasContext && maskedBody) {
+    const lineNumRe = /(?:^|\n)[ \t]*(\d{4,8}|\d{3}[\s-]\d{3}|\d{4}[\s-]\d{4})[ \t]*(?=\n|$)/g;
+    for (const m of maskedBody.matchAll(lineNumRe)) {
+      const codeStr = m[1];
+      const offset = m.index + m[0].indexOf(codeStr);
+      addCandidate(codeStr, maskedBody, offset, codeStr.length, 64, false);
+    }
+  }
+
+  // 6) Baglam varsa govdedeki genel 5-8 haneli adaylar
+  if (hasContext && maskedBody) {
+    const bodyNumRe = /\b(\d{5,8}|\d{3}[\s-]\d{3})\b/g;
+    for (const m of maskedBody.matchAll(bodyNumRe)) {
+      addCandidate(m[1], maskedBody, m.index, m[1].length, 42, false);
+    }
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates[0].score >= 50 ? candidates[0] : null;
+}
+
+async function mailFetchWithTimeout(url, options = {}, timeoutMs = 10000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, Object.assign({}, options, { signal: controller.signal }));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function mailParseListAccountsText(rawText) {
+  const cleaned = String(rawText || "").replace(/^\)\]\}'\s*/, "").trim();
+  if (!cleaned) return [];
+  let data;
+  try {
+    data = JSON.parse(cleaned);
+  } catch (e) {
+    return [];
+  }
+  const rows = Array.isArray(data) && Array.isArray(data[1]) ? data[1] : [];
+  const list = [];
+  rows.forEach((row, idx) => {
+    if (!Array.isArray(row)) return;
+    const email = String(row[3] || "").trim().toLowerCase();
+    if (!email || !email.includes("@")) return;
+    list.push({
+      slot: idx,
+      name: String(row[2] || "").trim(),
+      email,
+      avatar: typeof row[4] === "string" ? row[4] : "",
+      valid: row[1] !== 0
+    });
+  });
+  return list;
+}
+
+async function mailDiscoverBrowserAccounts() {
+  const url = "https://accounts.google.com/ListAccounts?gpsia=1&source=ChromiumBrowser&json=standard";
+  try {
+    const postRes = await mailFetchWithTimeout(url, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: " "
+    }, 7000);
+    if (postRes.ok) {
+      const parsed = mailParseListAccountsText(await postRes.text());
+      if (parsed.length > 0) return parsed;
+    }
+  } catch (e) { void e; }
+
+  try {
+    const getRes = await mailFetchWithTimeout(url, {
+      method: "GET",
+      credentials: "include"
+    }, 7000);
+    if (getRes.ok) {
+      return mailParseListAccountsText(await getRes.text());
+    }
+  } catch (e) { void e; }
+
+  return [];
+}
+
+function mailExtractXmlTag(block, tag) {
+  const re = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, "i");
+  const m = block.match(re);
+  return m ? mailDecodeEntities(m[1]).trim() : "";
+}
+
+function mailParseAtomXml(xmlText, slot, hintedEmail) {
+  const feedTitle = mailExtractXmlTag(xmlText, "title");
+  const titleEmailMatch = feedTitle.match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/);
+  const fullCountRaw = mailExtractXmlTag(xmlText, "fullcount");
+  const unreadCount = parseInt(fullCountRaw, 10) || 0;
+
+  let accountEmail = (titleEmailMatch && titleEmailMatch[1]) ? titleEmailMatch[1].toLowerCase() : (hintedEmail || "");
+  const entries = [];
+  const entryRe = /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi;
+  let m;
+  while ((m = entryRe.exec(xmlText)) !== null) {
+    const block = m[1];
+    const subject = mailExtractXmlTag(block, "title") || "(Konu yok)";
+    const summary = mailExtractXmlTag(block, "summary");
+    const atomId = mailExtractXmlTag(block, "id");
+    const issued = mailExtractXmlTag(block, "issued") || mailExtractXmlTag(block, "modified");
+    const authorBlock = mailExtractXmlTag(block, "author");
+    const authorName = mailExtractXmlTag(authorBlock, "name");
+    const authorEmail = mailExtractXmlTag(authorBlock, "email");
+
+    const linkMatch = block.match(/<link[^>]*\bhref="([^"]+)"/i);
+    const linkHref = linkMatch ? mailDecodeEntities(linkMatch[1]) : "";
+    let msgId = "";
+    if (linkHref) {
+      try {
+        const u = new URL(linkHref);
+        msgId = u.searchParams.get("message_id") || "";
+        const accParam = u.searchParams.get("account_id");
+        if (!accountEmail && accParam && accParam.includes("@")) accountEmail = accParam.toLowerCase();
+      } catch (e) { void e; }
+    }
+
+    const ts = Date.parse(issued) || Date.now();
+    const openUrl = msgId
+      ? `https://mail.google.com/mail/u/${slot}/#inbox/${encodeURIComponent(msgId)}`
+      : (linkHref || `https://mail.google.com/mail/u/${slot}/`);
+
+    const otp = extractVerificationCode(subject, summary, "");
+    entries.push({
+      id: msgId || atomId || `${slot}_${ts}_${entries.length}`,
+      messageId: msgId,
+      slot,
+      accountEmail,
+      source: "atom",
+      subject,
+      snippet: summary,
+      bodyText: summary,
+      fromName: authorName || authorEmail || "Bilinmeyen Gönderen",
+      fromEmail: authorEmail || "",
+      dateMs: ts,
+      unread: true,
+      url: openUrl,
+      code: otp ? otp.code : "",
+      codeDisplay: otp ? otp.display : ""
+    });
+  }
+
+  return { accountEmail, unreadCount, entries };
+}
+
+async function mailGetSlotIk(slot) {
+  if (mailIkCache.has(slot)) return mailIkCache.get(slot);
+  try {
+    const res = await mailFetchWithTimeout(`https://mail.google.com/mail/u/${slot}/`, {
+      method: "GET",
+      credentials: "include"
+    }, 6000);
+    if (!res.ok || !res.url.startsWith("https://mail.google.com/")) return "";
+    const html = await res.text();
+    const m = html.match(/"ik"\s*:\s*"([a-f0-9]{6,20})"/i) || html.match(/GLOBALS=\[[^\]]*?"([a-f0-9]{8,20})"/i);
+    const ik = m ? m[1] : "";
+    if (ik) mailIkCache.set(slot, ik);
+    return ik;
+  } catch (e) {
+    return "";
+  }
+}
+
+async function mailEnrichAtomEntry(entry) {
+  if (!entry || entry.code || !entry.messageId || entry.slot === undefined) return;
+  const ik = await mailGetSlotIk(entry.slot);
+  if (!ik) return;
+  try {
+    const url = `https://mail.google.com/mail/u/${entry.slot}/?ui=2&ik=${encodeURIComponent(ik)}&view=pt&search=all&th=${encodeURIComponent(entry.messageId)}`;
+    const res = await mailFetchWithTimeout(url, { method: "GET", credentials: "include" }, 4500);
+    if (!res.ok || !res.url.startsWith("https://mail.google.com/")) return;
+    const html = await res.text();
+    if (!html || /accounts\.google\.com\/ServiceLogin/i.test(html)) return;
+    const plain = mailHtmlToText(html);
+    if (plain && plain.length > (entry.bodyText || "").length) {
+      entry.bodyText = plain.slice(0, 6000);
+      const otp = extractVerificationCode(entry.subject, entry.bodyText, entry.snippet);
+      if (otp) {
+        entry.code = otp.code;
+        entry.codeDisplay = otp.display;
+      }
+    }
+  } catch (e) { void e; }
+}
+
+async function mailFetchAtomForSlot(slot, hintedEmail) {
+  const url = `https://mail.google.com/mail/u/${slot}/feed/atom`;
+  try {
+    const res = await mailFetchWithTimeout(url, {
+      method: "GET",
+      credentials: "include",
+      cache: "no-store"
+    }, 9000);
+    if (res.status === 401 || res.status === 403) {
+      return { status: "unauthorized", slot, email: hintedEmail || "" };
+    }
+    if (!res.ok) {
+      return { status: "error", slot, email: hintedEmail || "", error: `HTTP ${res.status}` };
+    }
+    if (!res.url || !res.url.startsWith("https://mail.google.com/")) {
+      return { status: "signed_out", slot, email: hintedEmail || "" };
+    }
+    const xml = await res.text();
+    if (!xml || !/<feed[\s>]/i.test(xml)) {
+      return { status: "signed_out", slot, email: hintedEmail || "" };
+    }
+    const parsed = mailParseAtomXml(xml, slot, hintedEmail);
+    return {
+      status: "ok",
+      slot,
+      email: parsed.accountEmail,
+      unreadCount: parsed.unreadCount,
+      entries: parsed.entries
+    };
+  } catch (e) {
+    return { status: "error", slot, email: hintedEmail || "", error: e.message || "Ağ hatası" };
+  }
+}
+
+function mailBase64UrlEncode(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function mailBase64UrlDecodeUtf8(b64u) {
+  if (!b64u) return "";
+  try {
+    const norm = String(b64u).replace(/-/g, "+").replace(/_/g, "/");
+    const pad = norm.length % 4 === 0 ? "" : "=".repeat(4 - (norm.length % 4));
+    const bin = atob(norm + pad);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+  } catch (e) {
+    return "";
+  }
+}
+
+function mailExtractMimeBodies(payload, acc = { plain: [], html: [] }) {
+  if (!payload) return acc;
+  const mime = String(payload.mimeType || "").toLowerCase();
+  if (payload.body && payload.body.data) {
+    const decoded = mailBase64UrlDecodeUtf8(payload.body.data);
+    if (decoded) {
+      if (mime === "text/plain") acc.plain.push(decoded);
+      else if (mime === "text/html") acc.html.push(decoded);
+      else if (!payload.parts || payload.parts.length === 0) acc.plain.push(decoded);
+    }
+  }
+  if (Array.isArray(payload.parts)) {
+    for (const part of payload.parts) mailExtractMimeBodies(part, acc);
+  }
+  return acc;
+}
+
+function mailParseFromHeader(rawFrom) {
+  const s = String(rawFrom || "").trim();
+  const m = s.match(/^"?([^"<]+?)"?\s*<([^>]+)>$/);
+  if (m) return { name: m[1].trim(), email: m[2].trim() };
+  if (s.includes("@")) return { name: s.split("@")[0], email: s };
+  return { name: s || "Bilinmeyen Gönderen", email: "" };
+}
+
+async function mailLaunchAuthFlow(url, interactive) {
+  return new Promise((resolve, reject) => {
+    if (!chrome.identity || !chrome.identity.launchWebAuthFlow) {
+      reject(new Error("Tarayıcı kimlik API'si (identity) kullanılamıyor."));
+      return;
+    }
+    chrome.identity.launchWebAuthFlow({ url, interactive }, (responseUrl) => {
+      if (chrome.runtime.lastError || !responseUrl) {
+        reject(new Error(chrome.runtime.lastError ? chrome.runtime.lastError.message : "OAuth oturumu iptal edildi."));
+        return;
+      }
+      resolve(responseUrl);
+    });
+  });
+}
+
+async function handleMailOAuthConnect(rawClientId, rawClientSecret) {
+  const clientId = String(rawClientId || "").trim();
+  const clientSecret = String(rawClientSecret || "").trim();
+  if (!clientId) throw new Error("Lütfen Google OAuth Client ID girin.");
+
+  await chrome.storage.local.set({ mailOAuthClientId: clientId, mailOAuthClientSecret: clientSecret });
+
+  const redirectUri = chrome.identity.getRedirectURL();
+  const scopes = [
+    "https://www.googleapis.com/auth/gmail.readonly",
+    "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/userinfo.profile"
+  ].join(" ");
+
+  let accessToken = "";
+  let refreshToken = "";
+  let expiresAt = 0;
+
+  if (clientSecret) {
+    const verifierBytes = new Uint8Array(32);
+    crypto.getRandomValues(verifierBytes);
+    const codeVerifier = mailBase64UrlEncode(verifierBytes);
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(codeVerifier));
+    const codeChallenge = mailBase64UrlEncode(new Uint8Array(digest));
+
+    const authUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+    authUrl.searchParams.set("client_id", clientId);
+    authUrl.searchParams.set("redirect_uri", redirectUri);
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("scope", scopes);
+    authUrl.searchParams.set("access_type", "offline");
+    authUrl.searchParams.set("prompt", "consent select_account");
+    authUrl.searchParams.set("code_challenge", codeChallenge);
+    authUrl.searchParams.set("code_challenge_method", "S256");
+
+    const respUrl = await mailLaunchAuthFlow(authUrl.toString(), true);
+    const parsedUrl = new URL(respUrl);
+    const errParam = parsedUrl.searchParams.get("error");
+    if (errParam) throw new Error(`OAuth hatası: ${errParam}`);
+    const code = parsedUrl.searchParams.get("code");
+    if (!code) throw new Error("Yetkilendirme kodu alınamadı.");
+
+    const tokenRes = await mailFetchWithTimeout("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: clientId,
+        client_secret: clientSecret,
+        code,
+        code_verifier: codeVerifier,
+        redirect_uri: redirectUri,
+        grant_type: "authorization_code"
+      }).toString()
+    }, 10000);
+    const tokenJson = await tokenRes.json().catch(() => ({}));
+    if (!tokenRes.ok || !tokenJson.access_token) {
+      throw new Error(tokenJson.error_description || tokenJson.error || "Erişim belirteci alınamadı.");
+    }
+    accessToken = tokenJson.access_token;
+    refreshToken = tokenJson.refresh_token || "";
+    expiresAt = Date.now() + ((Number(tokenJson.expires_in) || 3600) * 1000);
+  } else {
+    const authUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+    authUrl.searchParams.set("client_id", clientId);
+    authUrl.searchParams.set("redirect_uri", redirectUri);
+    authUrl.searchParams.set("response_type", "token");
+    authUrl.searchParams.set("scope", scopes);
+    authUrl.searchParams.set("prompt", "select_account");
+
+    const respUrl = await mailLaunchAuthFlow(authUrl.toString(), true);
+    const hashStr = new URL(respUrl).hash.replace(/^#/, "");
+    const hashParams = new URLSearchParams(hashStr);
+    const errParam = hashParams.get("error");
+    if (errParam) throw new Error(`OAuth hatası: ${errParam}`);
+    accessToken = hashParams.get("access_token") || "";
+    if (!accessToken) throw new Error("Erişim belirteci alınamadı.");
+    expiresAt = Date.now() + ((Number(hashParams.get("expires_in")) || 3600) * 1000);
+  }
+
+  const infoRes = await mailFetchWithTimeout("https://www.googleapis.com/oauth2/v2/userinfo", {
+    headers: { Authorization: `Bearer ${accessToken}` }
+  }, 8000);
+  if (!infoRes.ok) throw new Error("Kullanıcı profili alınamadı.");
+  const info = await infoRes.json();
+  const email = String(info.email || "").trim().toLowerCase();
+  if (!email) throw new Error("Hesap e-posta adresi alınamadı.");
+
+  const account = {
+    email,
+    name: String(info.name || "").trim(),
+    avatar: String(info.picture || "").trim(),
+    accessToken,
+    refreshToken,
+    expiresAt
+  };
+
+  const stored = await chrome.storage.local.get(["mailOAuthAccounts"]);
+  const list = Array.isArray(stored.mailOAuthAccounts) ? stored.mailOAuthAccounts : [];
+  const filtered = list.filter((x) => x && x.email !== email);
+  filtered.push(account);
+  await chrome.storage.local.set({ mailOAuthAccounts: filtered });
+  mailMemoryCache = null;
+
+  return { email: account.email, name: account.name, avatar: account.avatar };
+}
+
+async function handleMailOAuthDisconnect(email) {
+  const target = String(email || "").trim().toLowerCase();
+  if (!target) return;
+  const stored = await chrome.storage.local.get(["mailOAuthAccounts"]);
+  const list = Array.isArray(stored.mailOAuthAccounts) ? stored.mailOAuthAccounts : [];
+  const next = list.filter((x) => x && x.email !== target);
+  await chrome.storage.local.set({ mailOAuthAccounts: next });
+  mailMemoryCache = null;
+}
+
+async function mailEnsureOAuthToken(acc, clientId, clientSecret) {
+  if (acc.accessToken && acc.expiresAt && Date.now() < acc.expiresAt - 60000) {
+    return acc.accessToken;
+  }
+  if (acc.refreshToken && clientId && clientSecret) {
+    const res = await mailFetchWithTimeout("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: clientId,
+        client_secret: clientSecret,
+        refresh_token: acc.refreshToken,
+        grant_type: "refresh_token"
+      }).toString()
+    }, 9000);
+    const json = await res.json().catch(() => ({}));
+    if (res.ok && json.access_token) {
+      acc.accessToken = json.access_token;
+      acc.expiresAt = Date.now() + ((Number(json.expires_in) || 3600) * 1000);
+      return acc.accessToken;
+    }
+  }
+  if (clientId && !clientSecret) {
+    try {
+      const redirectUri = chrome.identity.getRedirectURL();
+      const authUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+      authUrl.searchParams.set("client_id", clientId);
+      authUrl.searchParams.set("redirect_uri", redirectUri);
+      authUrl.searchParams.set("response_type", "token");
+      authUrl.searchParams.set("scope", "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile");
+      authUrl.searchParams.set("login_hint", acc.email);
+      authUrl.searchParams.set("prompt", "none");
+      const respUrl = await mailLaunchAuthFlow(authUrl.toString(), false);
+      const hashParams = new URLSearchParams(new URL(respUrl).hash.replace(/^#/, ""));
+      const tok = hashParams.get("access_token");
+      if (tok) {
+        acc.accessToken = tok;
+        acc.expiresAt = Date.now() + ((Number(hashParams.get("expires_in")) || 3600) * 1000);
+        return tok;
+      }
+    } catch (e) { void e; }
+  }
+  return "";
+}
+
+async function mailFetchOAuthMessages(oauthAccounts, clientId, clientSecret) {
+  const results = [];
+  let updatedAny = false;
+
+  for (const acc of oauthAccounts) {
+    if (!acc || !acc.email) continue;
+    const prevToken = acc.accessToken;
+    const token = await mailEnsureOAuthToken(acc, clientId, clientSecret);
+    if (acc.accessToken !== prevToken) updatedAny = true;
+    if (!token) {
+      results.push({ email: acc.email, name: acc.name || "", avatar: acc.avatar || "", status: "reauth", messages: [] });
+      continue;
+    }
+
+    try {
+      const listRes = await mailFetchWithTimeout(
+        "https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=25&includeSpamTrash=false",
+        { headers: { Authorization: `Bearer ${token}` } },
+        10000
+      );
+      if (listRes.status === 401) {
+        acc.expiresAt = 0;
+        updatedAny = true;
+        results.push({ email: acc.email, name: acc.name || "", avatar: acc.avatar || "", status: "reauth", messages: [] });
+        continue;
+      }
+      if (!listRes.ok) {
+        results.push({ email: acc.email, name: acc.name || "", avatar: acc.avatar || "", status: "error", messages: [], error: `HTTP ${listRes.status}` });
+        continue;
+      }
+
+      const listData = await listRes.json();
+      const refs = Array.isArray(listData.messages) ? listData.messages.slice(0, 25) : [];
+      const msgs = new Array(refs.length);
+      let cursor = 0;
+      const CONC = 5;
+      const workers = Array.from({ length: Math.min(CONC, refs.length) }, async () => {
+        while (cursor < refs.length) {
+          const i = cursor++;
+          const ref = refs[i];
+          try {
+            const mRes = await mailFetchWithTimeout(
+              `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(ref.id)}?format=full`,
+              { headers: { Authorization: `Bearer ${token}` } },
+              9000
+            );
+            if (!mRes.ok) continue;
+            const m = await mRes.json();
+            const headers = Array.isArray(m.payload?.headers) ? m.payload.headers : [];
+            const getHdr = (name) => {
+              const found = headers.find((h) => String(h.name || "").toLowerCase() === name);
+              return found ? String(found.value || "") : "";
+            };
+            const subject = getHdr("subject") || "(Konu yok)";
+            const fromParsed = mailParseFromHeader(getHdr("from"));
+            const snippet = mailDecodeEntities(m.snippet || "");
+            const bodies = mailExtractMimeBodies(m.payload);
+            const rawPlain = bodies.plain.join("\n").trim();
+            const rawHtmlText = mailHtmlToText(bodies.html.join("\n"));
+            const bodyText = rawPlain || rawHtmlText || snippet;
+            const dateMs = Number(m.internalDate) || Date.parse(getHdr("date")) || Date.now();
+            const unread = Array.isArray(m.labelIds) && m.labelIds.includes("UNREAD");
+            const otp = extractVerificationCode(subject, bodyText, snippet);
+
+            msgs[i] = {
+              id: m.id,
+              messageId: m.threadId || m.id,
+              accountEmail: acc.email,
+              source: "oauth",
+              subject,
+              snippet,
+              bodyText: bodyText.slice(0, 6000),
+              fromName: fromParsed.name,
+              fromEmail: fromParsed.email,
+              dateMs,
+              unread,
+              url: `https://mail.google.com/mail/u/?authuser=${encodeURIComponent(acc.email)}#all/${encodeURIComponent(m.threadId || m.id)}`,
+              code: otp ? otp.code : "",
+              codeDisplay: otp ? otp.display : ""
+            };
+          } catch (e) { void e; }
+        }
+      });
+      await Promise.all(workers);
+      results.push({
+        email: acc.email,
+        name: acc.name || "",
+        avatar: acc.avatar || "",
+        status: "ok",
+        messages: msgs.filter(Boolean)
+      });
+    } catch (e) {
+      results.push({ email: acc.email, name: acc.name || "", avatar: acc.avatar || "", status: "error", messages: [], error: e.message });
+    }
+  }
+
+  if (updatedAny) {
+    await chrome.storage.local.set({ mailOAuthAccounts: oauthAccounts });
+  }
+  return results;
+}
+
+async function handleMailFetch(forceRefresh = false) {
+  if (!forceRefresh && mailMemoryCache && (Date.now() - mailMemoryCacheAt < MAIL_CACHE_TTL_MS)) {
+    return mailMemoryCache;
+  }
+  if (!forceRefresh && mailInflightPromise) {
+    return mailInflightPromise;
+  }
+
+  const run = async () => {
+    const stored = await chrome.storage.local.get(["mailOAuthAccounts", "mailOAuthClientId", "mailOAuthClientSecret"]);
+    const oauthAccounts = Array.isArray(stored.mailOAuthAccounts) ? stored.mailOAuthAccounts : [];
+    const clientId = String(stored.mailOAuthClientId || "").trim();
+    const clientSecret = String(stored.mailOAuthClientSecret || "").trim();
+
+    const [browserDiscovered, oauthResults] = await Promise.all([
+      mailDiscoverBrowserAccounts(),
+      oauthAccounts.length > 0 ? mailFetchOAuthMessages(oauthAccounts, clientId, clientSecret) : Promise.resolve([])
+    ]);
+
+    const oauthEmailSet = new Set(oauthResults.filter((r) => r.status === "ok").map((r) => r.email));
+    const slotCount = Math.min(8, Math.max(browserDiscovered.length + 1, MAIL_MAX_SLOTS));
+    const slotPromises = [];
+    for (let s = 0; s < slotCount; s++) {
+      const hint = browserDiscovered.find((b) => b.slot === s);
+      slotPromises.push(mailFetchAtomForSlot(s, hint ? hint.email : ""));
+    }
+    const atomResults = await Promise.all(slotPromises);
+
+    const accountsMap = new Map();
+    for (const b of browserDiscovered) {
+      accountsMap.set(b.email, {
+        email: b.email,
+        name: b.name,
+        avatar: b.avatar,
+        slot: b.slot,
+        source: "browser",
+        status: b.valid ? "signed_out" : "signed_out",
+        unreadCount: 0
+      });
+    }
+
+    const allMessages = [];
+    const needEnrich = [];
+
+    for (const r of atomResults) {
+      if (r.status === "ok" && r.email) {
+        if (oauthEmailSet.has(r.email)) continue;
+        const prev = accountsMap.get(r.email) || { email: r.email, name: "", avatar: "", slot: r.slot };
+        accountsMap.set(r.email, Object.assign({}, prev, {
+          slot: r.slot,
+          source: "browser",
+          status: "ok",
+          unreadCount: r.unreadCount || 0
+        }));
+        for (const entry of r.entries) {
+          allMessages.push(entry);
+          if (!entry.code && entry.messageId && needEnrich.length < 4) {
+            needEnrich.push(entry);
+          }
+        }
+      } else if (r.status === "unauthorized" && r.email && !oauthEmailSet.has(r.email)) {
+        const prev = accountsMap.get(r.email) || { email: r.email, name: "", avatar: "", slot: r.slot };
+        accountsMap.set(r.email, Object.assign({}, prev, { status: "unauthorized" }));
+      }
+    }
+
+    if (needEnrich.length > 0) {
+      await Promise.all(needEnrich.map((e) => mailEnrichAtomEntry(e)));
+    }
+
+    for (const o of oauthResults) {
+      const prev = accountsMap.get(o.email) || {};
+      accountsMap.set(o.email, {
+        email: o.email,
+        name: o.name || prev.name || "",
+        avatar: o.avatar || prev.avatar || "",
+        slot: prev.slot,
+        source: "oauth",
+        status: o.status,
+        unreadCount: o.messages.filter((m) => m.unread).length,
+        error: o.error || ""
+      });
+      allMessages.push(...o.messages);
+    }
+
+    // Mükerrerleri (aynı hesap + mesajId veya konu+dakika) temizle
+    const dedupMap = new Map();
+    for (const msg of allMessages) {
+      const key = msg.accountEmail + "::" + (msg.messageId || msg.id);
+      const existing = dedupMap.get(key);
+      if (!existing || (msg.source === "oauth" && existing.source !== "oauth") || (msg.code && !existing.code)) {
+        dedupMap.set(key, msg);
+      }
+    }
+
+    const messages = Array.from(dedupMap.values()).sort((a, b) => (b.dateMs || 0) - (a.dateMs || 0));
+    const accounts = Array.from(accountsMap.values());
+    const unauthorizedSlots = atomResults.filter((r) => r.status === "unauthorized").length;
+
+    const payload = {
+      accounts,
+      messages,
+      unauthorizedSlots,
+      fetchedAt: Date.now()
+    };
+
+    mailMemoryCache = payload;
+    mailMemoryCacheAt = Date.now();
+    chrome.storage.local.set({
+      mailCachedState: {
+        accounts: accounts.slice(0, 20),
+        messages: messages.slice(0, 60),
+        fetchedAt: payload.fetchedAt
+      }
+    });
+    return payload;
+  };
+
+  mailInflightPromise = run().finally(() => {
+    mailInflightPromise = null;
+  });
+  return mailInflightPromise;
 }

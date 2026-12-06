@@ -228,6 +228,7 @@ const TAB_INFO = {
   translator: { title: "Dil Çevirmeni" },
   youtube: { title: "YouTube" },
   authenticator: { title: "Doğrulayıcı" },
+  mail: { title: "Mail" },
   music: { title: "Müzik Bul" },
   sound: { title: "Ses Mikseri" },
   settings: { title: "Ayarlar" }
@@ -330,12 +331,14 @@ function ensurePanelInit(tabId) {
   if (PANEL_INITTED[tabId]) {
     if (tabId === "sound" && typeof renderSoundList === "function") renderSoundList();
     if (tabId === "authenticator" && typeof refreshTotpActiveSite === "function") refreshTotpActiveSite();
+    if (tabId === "mail" && typeof refreshMailPanel === "function") refreshMailPanel(false);
     return;
   }
   PANEL_INITTED[tabId] = true;
   if (tabId === "translator") setupPageTranslatorActions();
   else if (tabId === "youtube") setupYouTubePanel();
   else if (tabId === "authenticator") setupAuthenticator();
+  else if (tabId === "mail") setupMailPanel();
   else if (tabId === "music") setupMusicPanel();
   else if (tabId === "sound") {
     setupSoundPanel();
@@ -3605,5 +3608,624 @@ function renderSoundList() {
     });
   }).catch(() => {
     listEl.innerHTML = '<div class="sound-empty-state">Sekme listesi alınamadı.</div>';
+  });
+}
+
+// ============================================================
+// MAİL & DOĞRULAMA KODLARI PANELİ
+// ============================================================
+let refreshMailPanel = null;
+
+function setupMailPanel() {
+  const modeCodesBtn = document.getElementById("mail-mode-codes");
+  const modeAllBtn = document.getElementById("mail-mode-all");
+  const refreshBtn = document.getElementById("mail-refresh-btn");
+  const accountsBtn = document.getElementById("mail-accounts-btn");
+  const accountHiddenEl = document.getElementById("mail-account-filter");
+  const accountOptionsEl = document.getElementById("mail-account-options");
+  const accountSelectEl = accountHiddenEl ? accountHiddenEl.closest(".custom-select") : null;
+  const searchEl = document.getElementById("mail-search");
+  const errorEl = document.getElementById("mail-error");
+  const listEl = document.getElementById("mail-list");
+
+  const accountsModal = document.getElementById("mail-accounts-modal");
+  const accountsCloseBtn = document.getElementById("mail-accounts-close");
+  const accountsListEl = document.getElementById("mail-accounts-list");
+  const oauthClientIdEl = document.getElementById("mail-oauth-client-id");
+  const oauthClientSecretEl = document.getElementById("mail-oauth-client-secret");
+  const oauthRedirectEl = document.getElementById("mail-oauth-redirect");
+  const copyRedirectBtn = document.getElementById("mail-copy-redirect");
+  const openGmailBtn = document.getElementById("mail-open-gmail-btn");
+  const oauthConnectBtn = document.getElementById("mail-oauth-connect-btn");
+  const oauthErrorEl = document.getElementById("mail-oauth-error");
+
+  const detailModal = document.getElementById("mail-detail-modal");
+  const detailCloseBtn = document.getElementById("mail-detail-close");
+  const detailSubjectEl = document.getElementById("mail-detail-subject");
+  const detailMetaEl = document.getElementById("mail-detail-meta");
+  const detailCodeBarEl = document.getElementById("mail-detail-code-bar");
+  const detailCodeEl = document.getElementById("mail-detail-code");
+  const detailCopyCodeBtn = document.getElementById("mail-detail-copy-code");
+  const detailBodyEl = document.getElementById("mail-detail-body");
+  const detailOpenBtn = document.getElementById("mail-detail-open");
+
+  if (!listEl) return;
+
+  const FREE_MAIL_DOMAINS = new Set([
+    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com",
+    "yahoo.com", "icloud.com", "me.com", "yandex.com", "proton.me", "protonmail.com"
+  ]);
+  const ACC_COLORS = [
+    "#0d9488", "#0284c7", "#059669", "#d97706",
+    "#e11d48", "#0891b2", "#ea580c", "#475569"
+  ];
+
+  let filterMode = "codes";
+  let selectedAccount = "all";
+  let searchQuery = "";
+  let stateAccounts = [];
+  let stateMessages = [];
+  let stateUnauthorized = 0;
+  let hasLoadedOnce = false;
+  let activeDetailMsg = null;
+
+  function mailAccountColor(email) {
+    let h = 0;
+    const s = String(email || "");
+    for (let i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+    return ACC_COLORS[Math.abs(h) % ACC_COLORS.length];
+  }
+
+  function mailShowError(msg) {
+    if (!errorEl) return;
+    if (!msg) { errorEl.hidden = true; return; }
+    errorEl.textContent = msg;
+    errorEl.hidden = false;
+  }
+
+  function mailFormatTime(ms) {
+    if (!ms) return "";
+    const d = new Date(ms);
+    const now = new Date();
+    const hhmm = String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+    if (d.toDateString() === now.toDateString()) return hhmm;
+    const yest = new Date(now);
+    yest.setDate(now.getDate() - 1);
+    if (d.toDateString() === yest.toDateString()) return "Dün " + hhmm;
+    const months = ["Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara"];
+    if (d.getFullYear() === now.getFullYear()) return `${d.getDate()} ${months[d.getMonth()]}`;
+    return `${String(d.getDate()).padStart(2, "0")}.${String(d.getMonth() + 1).padStart(2, "0")}.${d.getFullYear()}`;
+  }
+
+  function mailSenderDomain(msg) {
+    const email = String(msg.fromEmail || "").toLowerCase();
+    const at = email.indexOf("@");
+    if (at < 0) return "";
+    const dom = email.slice(at + 1).trim();
+    if (!dom || FREE_MAIL_DOMAINS.has(dom)) return "";
+    const parts = dom.split(".");
+    if (parts.length > 2 && !/^(co|com|org|net|gov|edu)\.[a-z]{2}$/.test(parts.slice(-2).join("."))) {
+      return parts.slice(-2).join(".");
+    }
+    return dom;
+  }
+
+  function buildSenderIconEl(msg) {
+    const wrap = document.createElement("div");
+    wrap.className = "mail-sender-icon";
+    const title = msg.fromName || msg.fromEmail || "?";
+    const setMono = () => {
+      wrap.classList.remove("has-img");
+      wrap.textContent = title.trim().charAt(0).toUpperCase() || "?";
+      wrap.style.backgroundColor = mailAccountColor(title);
+      wrap.style.color = "#ffffff";
+    };
+    const dom = mailSenderDomain(msg);
+    if (dom) {
+      wrap.classList.add("has-img");
+      const img = document.createElement("img");
+      img.src = "https://www.google.com/s2/favicons?domain=" + encodeURIComponent(dom) + "&sz=64";
+      img.alt = "";
+      img.draggable = false;
+      img.addEventListener("error", setMono, { once: true });
+      img.addEventListener("load", () => {
+        if (img.naturalWidth <= 16 && img.naturalHeight <= 16) setMono();
+      }, { once: true });
+      wrap.appendChild(img);
+    } else {
+      setMono();
+    }
+    return wrap;
+  }
+
+  function syncModeButtons() {
+    if (modeCodesBtn) modeCodesBtn.classList.toggle("active", filterMode === "codes");
+    if (modeAllBtn) modeAllBtn.classList.toggle("active", filterMode === "all");
+  }
+
+  function renderAccountFilterOptions() {
+    if (!accountOptionsEl || !accountHiddenEl || !accountSelectEl) return;
+    const emails = Array.from(new Set(stateAccounts.map((a) => a.email).filter(Boolean)));
+    if (selectedAccount !== "all" && !emails.includes(selectedAccount)) {
+      emails.push(selectedAccount);
+    }
+
+    accountOptionsEl.innerHTML = "";
+    const allOpt = document.createElement("div");
+    allOpt.className = "custom-option" + (selectedAccount === "all" ? " active" : "");
+    allOpt.setAttribute("data-value", "all");
+    allOpt.textContent = emails.length > 0 ? `Tüm Hesaplar (${emails.length})` : "Tüm Hesaplar";
+    accountOptionsEl.appendChild(allOpt);
+
+    emails.forEach((em) => {
+      const opt = document.createElement("div");
+      opt.className = "custom-option" + (selectedAccount === em ? " active" : "");
+      opt.setAttribute("data-value", em);
+      const dot = document.createElement("span");
+      dot.className = "mail-acc-dot";
+      dot.style.backgroundColor = mailAccountColor(em);
+      const lbl = document.createElement("span");
+      lbl.className = "option-label";
+      lbl.textContent = em;
+      opt.appendChild(dot);
+      opt.appendChild(lbl);
+      accountOptionsEl.appendChild(opt);
+    });
+
+    accountHiddenEl.value = selectedAccount;
+    const triggerSpan = accountSelectEl.querySelector(".custom-select-trigger span");
+    if (triggerSpan) {
+      const activeOpt = accountOptionsEl.querySelector(`.custom-option[data-value='${CSS.escape(selectedAccount)}']`) || allOpt;
+      triggerSpan.replaceChildren(...Array.from(activeOpt.childNodes).map((n) => n.cloneNode(true)));
+    }
+  }
+
+  function openDetailModal(msg) {
+    if (!detailModal || !msg) return;
+    activeDetailMsg = msg;
+    if (detailSubjectEl) detailSubjectEl.textContent = msg.subject || "(Konu yok)";
+    if (detailMetaEl) {
+      const who = msg.fromEmail ? `${msg.fromName} <${msg.fromEmail}>` : msg.fromName;
+      detailMetaEl.textContent = `${who} · ${msg.accountEmail} · ${mailFormatTime(msg.dateMs)}`;
+    }
+    if (detailCodeBarEl && detailCodeEl) {
+      if (msg.code) {
+        detailCodeEl.textContent = msg.codeDisplay || msg.code;
+        detailCodeBarEl.hidden = false;
+      } else {
+        detailCodeBarEl.hidden = true;
+      }
+    }
+    if (detailBodyEl) {
+      detailBodyEl.textContent = (msg.bodyText || msg.snippet || "(İçerik yok)").trim();
+    }
+    detailModal.hidden = false;
+  }
+
+  function closeDetailModal() {
+    if (detailModal) detailModal.hidden = true;
+    activeDetailMsg = null;
+  }
+
+  function renderAccountsModalList() {
+    if (!accountsListEl) return;
+    accountsListEl.innerHTML = "";
+    if (stateAccounts.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "yt-cache-empty";
+      empty.textContent = "Algılanan Gmail hesabı yok. Tarayıcıda Gmail'e giriş yapın veya aşağıdan OAuth ile bağlayın.";
+      accountsListEl.appendChild(empty);
+      return;
+    }
+
+    stateAccounts.forEach((acc) => {
+      const row = document.createElement("div");
+      row.className = "mail-acc-row";
+
+      const av = document.createElement("div");
+      av.className = "mail-acc-avatar";
+      av.style.backgroundColor = mailAccountColor(acc.email);
+      if (acc.avatar) {
+        const img = document.createElement("img");
+        img.src = acc.avatar;
+        img.alt = "";
+        img.addEventListener("error", () => {
+          img.remove();
+          av.textContent = acc.email.charAt(0).toUpperCase();
+        }, { once: true });
+        av.appendChild(img);
+      } else {
+        av.textContent = acc.email.charAt(0).toUpperCase();
+      }
+      row.appendChild(av);
+
+      const info = document.createElement("div");
+      info.className = "mail-acc-info";
+      const emailEl = document.createElement("div");
+      emailEl.className = "mail-acc-email";
+      emailEl.textContent = acc.email;
+      const statusEl = document.createElement("div");
+      statusEl.className = "mail-acc-status";
+      if (acc.source === "oauth") {
+        if (acc.status === "ok") statusEl.textContent = "OAuth bağlı · Tüm postalar";
+        else if (acc.status === "reauth") { statusEl.textContent = "Oturum süresi doldu, yeniden bağlayın"; statusEl.classList.add("is-err"); }
+        else { statusEl.textContent = acc.error || "Bağlantı hatası"; statusEl.classList.add("is-err"); }
+      } else {
+        if (acc.status === "ok") statusEl.textContent = `Tarayıcı oturumu · ${acc.unreadCount || 0} okunmamış`;
+        else if (acc.status === "unauthorized") { statusEl.textContent = "Atom erişimi kapalı (401) · OAuth ile bağlanabilir"; statusEl.classList.add("is-err"); }
+        else statusEl.textContent = "Oturum kapalı";
+      }
+      info.appendChild(emailEl);
+      info.appendChild(statusEl);
+      row.appendChild(info);
+
+      if (acc.source === "oauth") {
+        const rmBtn = document.createElement("button");
+        rmBtn.type = "button";
+        rmBtn.className = "totp-icon-btn danger";
+        rmBtn.title = "Hesabı Kaldır";
+        rmBtn.innerHTML = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path></svg>';
+        rmBtn.addEventListener("click", () => {
+          chrome.runtime.sendMessage({ action: "mail-oauth-disconnect", email: acc.email }, () => {
+            if (selectedAccount === acc.email) {
+              selectedAccount = "all";
+              chrome.storage.local.set({ mailSelectedAccount: "all" });
+            }
+            fetchMailData(true);
+          });
+        });
+        row.appendChild(rmBtn);
+      } else {
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = "totp-icon-btn";
+        openBtn.title = "Gmail'de Aç";
+        openBtn.innerHTML = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>';
+        openBtn.addEventListener("click", () => {
+          const u = acc.slot !== undefined
+            ? `https://mail.google.com/mail/u/${acc.slot}/`
+            : `https://mail.google.com/mail/u/?authuser=${encodeURIComponent(acc.email)}`;
+          chrome.tabs.create({ url: u });
+        });
+        row.appendChild(openBtn);
+      }
+
+      accountsListEl.appendChild(row);
+    });
+  }
+
+  function renderMailList() {
+    mailShowError(null);
+
+    if (!hasLoadedOnce && stateMessages.length === 0 && stateAccounts.length === 0) {
+      listEl.innerHTML = '<div class="yt-cache-empty">Postalar yükleniyor...</div>';
+      return;
+    }
+
+    const q = searchQuery.trim().toLowerCase();
+    const accountScoped = stateMessages.filter((m) => selectedAccount === "all" || m.accountEmail === selectedAccount);
+    const modeScoped = accountScoped.filter((m) => filterMode === "all" || !!m.code);
+    const filtered = modeScoped.filter((m) => {
+      if (!q) return true;
+      const hay = [m.fromName, m.fromEmail, m.subject, m.code, m.accountEmail, m.snippet].join(" ").toLowerCase();
+      return hay.includes(q);
+    });
+
+    if (stateUnauthorized > 0 && stateMessages.length === 0) {
+      mailShowError("Tarayıcı oturumu posta erişimi reddetti (401). Gmail'e giriş yapın veya Hesaplar menüsünden OAuth ile bağlayın.");
+    }
+
+    listEl.innerHTML = "";
+    if (filtered.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "sound-empty-state";
+      const span = document.createElement("span");
+      if (stateAccounts.length === 0) {
+        span.textContent = "Açık Gmail hesabı bulunamadı.";
+      } else if (q) {
+        span.textContent = "Aramayla eşleşen posta bulunamadı.";
+      } else if (filterMode === "codes" && accountScoped.length > 0) {
+        span.textContent = "Doğrulama kodu içeren posta bulunamadı.";
+      } else if (filterMode === "codes") {
+        span.textContent = "Gelen kutusunda yeni doğrulama kodu yok.";
+      } else {
+        span.textContent = "Gösterilecek posta bulunamadı.";
+      }
+      empty.appendChild(span);
+
+      const acts = document.createElement("div");
+      acts.className = "mail-empty-actions";
+      if (filterMode === "codes" && accountScoped.length > 0 && !q) {
+        const showAllBtn = document.createElement("button");
+        showAllBtn.type = "button";
+        showAllBtn.className = "btn btn-secondary btn-small";
+        showAllBtn.textContent = `Tüm Postaları Göster (${accountScoped.length})`;
+        showAllBtn.addEventListener("click", () => {
+          filterMode = "all";
+          chrome.storage.local.set({ mailFilterMode: "all" });
+          syncModeButtons();
+          renderMailList();
+        });
+        acts.appendChild(showAllBtn);
+      }
+      if (stateAccounts.length === 0 || stateUnauthorized > 0) {
+        const openGm = document.createElement("button");
+        openGm.type = "button";
+        openGm.className = "btn btn-secondary btn-small";
+        openGm.textContent = "Gmail'i Aç";
+        openGm.addEventListener("click", () => chrome.tabs.create({ url: "https://mail.google.com/" }));
+        acts.appendChild(openGm);
+
+        const cfgBtn = document.createElement("button");
+        cfgBtn.type = "button";
+        cfgBtn.className = "btn btn-primary btn-small";
+        cfgBtn.textContent = "Hesap Bağla";
+        cfgBtn.addEventListener("click", openAccountsModal);
+        acts.appendChild(cfgBtn);
+      }
+      if (acts.childElementCount > 0) empty.appendChild(acts);
+      listEl.appendChild(empty);
+      return;
+    }
+
+    filtered.forEach((msg) => {
+      const card = document.createElement("div");
+      card.className = "mail-card" + (msg.unread ? " is-unread" : "") + (msg.code ? " has-code" : "");
+
+      card.appendChild(buildSenderIconEl(msg));
+
+      const info = document.createElement("div");
+      info.className = "mail-card-info";
+
+      const top = document.createElement("div");
+      top.className = "mail-card-top";
+      const sender = document.createElement("span");
+      sender.className = "mail-card-sender";
+      sender.textContent = msg.fromName || msg.fromEmail || "Gönderen";
+      const time = document.createElement("span");
+      time.className = "mail-card-time";
+      time.textContent = mailFormatTime(msg.dateMs);
+      top.appendChild(sender);
+      top.appendChild(time);
+      info.appendChild(top);
+
+      const subj = document.createElement("div");
+      subj.className = "mail-card-subject";
+      subj.textContent = msg.subject || "(Konu yok)";
+      subj.title = msg.subject || "";
+      info.appendChild(subj);
+
+      const sub = document.createElement("div");
+      sub.className = "mail-card-sub";
+      if (selectedAccount === "all" && msg.accountEmail) {
+        const accBadge = document.createElement("span");
+        accBadge.className = "mail-card-acc";
+        accBadge.style.color = mailAccountColor(msg.accountEmail);
+        accBadge.textContent = msg.accountEmail;
+        sub.appendChild(accBadge);
+      }
+      if (msg.snippet) {
+        const snip = document.createElement("span");
+        snip.className = "mail-card-snippet";
+        snip.textContent = msg.snippet;
+        sub.appendChild(snip);
+      }
+      if (sub.childElementCount > 0) info.appendChild(sub);
+      card.appendChild(info);
+
+      const right = document.createElement("div");
+      right.className = "mail-card-right";
+
+      let codePill = null;
+      if (msg.code) {
+        codePill = document.createElement("span");
+        codePill.className = "mail-code-pill";
+        codePill.title = "Kodu kopyalamak için tıkla";
+        codePill.textContent = msg.codeDisplay || msg.code;
+        right.appendChild(codePill);
+      }
+
+      const acts = document.createElement("div");
+      acts.className = "totp-card-actions";
+
+      const viewBtn = document.createElement("button");
+      viewBtn.type = "button";
+      viewBtn.className = "totp-icon-btn";
+      viewBtn.title = "İçeriği Oku";
+      viewBtn.innerHTML = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>';
+      viewBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openDetailModal(msg);
+      });
+      acts.appendChild(viewBtn);
+
+      if (msg.url) {
+        const extBtn = document.createElement("button");
+        extBtn.type = "button";
+        extBtn.className = "totp-icon-btn";
+        extBtn.title = "Gmail'de Aç";
+        extBtn.innerHTML = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>';
+        extBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          chrome.tabs.create({ url: msg.url });
+        });
+        acts.appendChild(extBtn);
+      }
+
+      right.appendChild(acts);
+      card.appendChild(right);
+
+      card.addEventListener("click", (e) => {
+        if (e.target.closest(".totp-icon-btn")) return;
+        if (msg.code && codePill) {
+          copyToClipboard(msg.code).then(() => {
+            card.classList.add("is-copied");
+            codePill.textContent = "Kopyalandı ✓";
+            setTimeout(() => {
+              card.classList.remove("is-copied");
+              codePill.textContent = msg.codeDisplay || msg.code;
+            }, 1250);
+          });
+        } else {
+          openDetailModal(msg);
+        }
+      });
+
+      listEl.appendChild(card);
+    });
+  }
+
+  function openAccountsModal() {
+    if (!accountsModal) return;
+    if (oauthErrorEl) oauthErrorEl.hidden = true;
+    renderAccountsModalList();
+    accountsModal.hidden = false;
+  }
+
+  function closeAccountsModal() {
+    if (accountsModal) accountsModal.hidden = true;
+  }
+
+  function fetchMailData(forceRefresh) {
+    if (refreshBtn) {
+      refreshBtn.disabled = true;
+      refreshBtn.classList.add("is-spinning");
+    }
+    chrome.runtime.sendMessage({ action: "mail-fetch", forceRefresh: !!forceRefresh }, (res) => {
+      if (refreshBtn) {
+        refreshBtn.disabled = false;
+        refreshBtn.classList.remove("is-spinning");
+      }
+      hasLoadedOnce = true;
+      if (chrome.runtime.lastError || !res || !res.success) {
+        mailShowError((res && res.error) || (chrome.runtime.lastError && chrome.runtime.lastError.message) || "Postalar alınamadı.");
+        renderMailList();
+        return;
+      }
+      stateAccounts = Array.isArray(res.accounts) ? res.accounts : [];
+      stateMessages = Array.isArray(res.messages) ? res.messages : [];
+      stateUnauthorized = Number(res.unauthorizedSlots) || 0;
+      renderAccountFilterOptions();
+      renderMailList();
+      if (accountsModal && !accountsModal.hidden) renderAccountsModalList();
+    });
+  }
+
+  refreshMailPanel = (force) => fetchMailData(!!force);
+
+  // Filtre butonlari ("Kodlar" / "Tüm Postalar") — kalici kaydedilir
+  modeCodesBtn?.addEventListener("click", () => {
+    filterMode = "codes";
+    chrome.storage.local.set({ mailFilterMode: "codes" });
+    syncModeButtons();
+    renderMailList();
+  });
+  modeAllBtn?.addEventListener("click", () => {
+    filterMode = "all";
+    chrome.storage.local.set({ mailFilterMode: "all" });
+    syncModeButtons();
+    renderMailList();
+  });
+
+  // Hesap secici — kalici kaydedilir
+  accountHiddenEl?.addEventListener("change", () => {
+    selectedAccount = accountHiddenEl.value || "all";
+    chrome.storage.local.set({ mailSelectedAccount: selectedAccount });
+    renderMailList();
+  });
+
+  searchEl?.addEventListener("input", () => {
+    searchQuery = searchEl.value || "";
+    renderMailList();
+  });
+
+  refreshBtn?.addEventListener("click", () => fetchMailData(true));
+  accountsBtn?.addEventListener("click", openAccountsModal);
+  accountsCloseBtn?.addEventListener("click", closeAccountsModal);
+  accountsModal?.addEventListener("click", (e) => {
+    if (e.target === accountsModal) closeAccountsModal();
+  });
+
+  detailCloseBtn?.addEventListener("click", closeDetailModal);
+  detailModal?.addEventListener("click", (e) => {
+    if (e.target === detailModal) closeDetailModal();
+  });
+  detailCopyCodeBtn?.addEventListener("click", () => {
+    if (!activeDetailMsg || !activeDetailMsg.code) return;
+    copyToClipboard(activeDetailMsg.code).then(() => {
+      const prev = detailCopyCodeBtn.textContent;
+      detailCopyCodeBtn.textContent = "Kopyalandı ✓";
+      setTimeout(() => { detailCopyCodeBtn.textContent = prev; }, 1200);
+    });
+  });
+  detailOpenBtn?.addEventListener("click", () => {
+    if (activeDetailMsg && activeDetailMsg.url) {
+      chrome.tabs.create({ url: activeDetailMsg.url });
+    }
+  });
+
+  openGmailBtn?.addEventListener("click", () => chrome.tabs.create({ url: "https://mail.google.com/" }));
+
+  copyRedirectBtn?.addEventListener("click", () => {
+    const val = oauthRedirectEl ? oauthRedirectEl.value : "";
+    if (!val) return;
+    copyToClipboard(val).then(() => {
+      copyRedirectBtn.textContent = "Kopyalandı";
+      setTimeout(() => { copyRedirectBtn.textContent = "Kopyala"; }, 1200);
+    });
+  });
+
+  oauthConnectBtn?.addEventListener("click", () => {
+    const clientId = oauthClientIdEl ? oauthClientIdEl.value.trim() : "";
+    const clientSecret = oauthClientSecretEl ? oauthClientSecretEl.value.trim() : "";
+    if (oauthErrorEl) oauthErrorEl.hidden = true;
+    if (!clientId) {
+      if (oauthErrorEl) {
+        oauthErrorEl.textContent = "Lütfen Google OAuth Client ID girin.";
+        oauthErrorEl.hidden = false;
+      }
+      return;
+    }
+    const spinner = oauthConnectBtn.querySelector(".loader-spinner");
+    oauthConnectBtn.disabled = true;
+    if (spinner) spinner.hidden = false;
+    chrome.runtime.sendMessage({ action: "mail-oauth-connect", clientId, clientSecret }, (res) => {
+      oauthConnectBtn.disabled = false;
+      if (spinner) spinner.hidden = true;
+      if (chrome.runtime.lastError || !res || !res.success) {
+        if (oauthErrorEl) {
+          oauthErrorEl.textContent = (res && res.error) || (chrome.runtime.lastError && chrome.runtime.lastError.message) || "Hesap bağlanamadı.";
+          oauthErrorEl.hidden = false;
+        }
+        return;
+      }
+      fetchMailData(true);
+    });
+  });
+
+  chrome.runtime.sendMessage({ action: "mail-get-redirect-uri" }, (res) => {
+    if (res && res.success && oauthRedirectEl) {
+      oauthRedirectEl.value = res.redirectUri || "";
+    }
+  });
+
+  // Tercihleri + son önbelleği yükle, ardından canlı veriyi çek
+  chrome.storage.local.get([
+    "mailFilterMode", "mailSelectedAccount", "mailOAuthClientId", "mailOAuthClientSecret", "mailCachedState"
+  ], (res) => {
+    filterMode = res.mailFilterMode === "all" ? "all" : "codes";
+    selectedAccount = typeof res.mailSelectedAccount === "string" && res.mailSelectedAccount ? res.mailSelectedAccount : "all";
+    if (oauthClientIdEl && res.mailOAuthClientId) oauthClientIdEl.value = res.mailOAuthClientId;
+    if (oauthClientSecretEl && res.mailOAuthClientSecret) oauthClientSecretEl.value = res.mailOAuthClientSecret;
+
+    syncModeButtons();
+    if (res.mailCachedState && typeof res.mailCachedState === "object") {
+      stateAccounts = Array.isArray(res.mailCachedState.accounts) ? res.mailCachedState.accounts : [];
+      stateMessages = Array.isArray(res.mailCachedState.messages) ? res.mailCachedState.messages : [];
+      hasLoadedOnce = stateAccounts.length > 0 || stateMessages.length > 0;
+    }
+    renderAccountFilterOptions();
+    renderMailList();
+    fetchMailData(false);
   });
 }
