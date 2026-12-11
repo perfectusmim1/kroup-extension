@@ -5,6 +5,101 @@
 
   const videoCache = (window.__geminiXVideoMetaCache = window.__geminiXVideoMetaCache || new Map());
   const MAX_CACHE = 80;
+  let xAdBlockEnabled = true;
+  try {
+    xAdBlockEnabled = localStorage.getItem("__geminiXAdBlock") !== "0";
+  } catch (e) { void e; }
+
+  function isTimelineGraphqlUrl(url) {
+    return /(?:\/i\/api\/|api\.x\.com\/)graphql\/.*(?:Tweet|Timeline|Home|UserTweets|Search|Explore|List|Communit|Bookmark|Likes)/i.test(String(url || ""));
+  }
+
+  function isPromotedGraphqlEntry(entry) {
+    if (!entry || typeof entry !== "object") return false;
+    if (typeof entry.entryId === "string" && /^(?:promoted[-_]?tweet|promoted[-_])/i.test(entry.entryId)) {
+      return true;
+    }
+    const ic = entry.content && entry.content.itemContent
+      ? entry.content.itemContent
+      : (entry.item && entry.item.itemContent ? entry.item.itemContent : null);
+    if (ic) {
+      if (ic.promotedMetadata) return true;
+      const tr = ic.tweet_results && ic.tweet_results.result;
+      if (tr && (tr.promotedMetadata || (tr.tweet && tr.tweet.promotedMetadata))) return true;
+    }
+    return false;
+  }
+
+  function stripPromotedFromGraphql(obj, depth) {
+    if (!obj || typeof obj !== "object" || depth > 16) return false;
+    let changed = false;
+    if (Array.isArray(obj)) {
+      for (let i = 0; i < obj.length; i++) {
+        if (stripPromotedFromGraphql(obj[i], depth + 1)) changed = true;
+      }
+      return changed;
+    }
+    if (Array.isArray(obj.entries)) {
+      const beforeLen = obj.entries.length;
+      const filtered = [];
+      for (let i = 0; i < obj.entries.length; i++) {
+        const e = obj.entries[i];
+        if (isPromotedGraphqlEntry(e)) {
+          changed = true;
+          continue;
+        }
+        if (e && e.content && Array.isArray(e.content.items)) {
+          const origItemsLen = e.content.items.length;
+          const keptItems = e.content.items.filter((it) => !isPromotedGraphqlEntry(it));
+          if (keptItems.length !== origItemsLen) {
+            e.content.items = keptItems;
+            changed = true;
+            if (origItemsLen > 0 && keptItems.length === 0) continue;
+          }
+        }
+        filtered.push(e);
+      }
+      if (filtered.length !== beforeLen) {
+        obj.entries = filtered;
+        changed = true;
+      }
+    }
+    if (Array.isArray(obj.items)) {
+      const beforeLen = obj.items.length;
+      const filtered = obj.items.filter((it) => !isPromotedGraphqlEntry(it));
+      if (filtered.length !== beforeLen) {
+        obj.items = filtered;
+        changed = true;
+      }
+    }
+    const keys = Object.keys(obj);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (k === "data" || k === "home" || k === "home_timeline_urt" || k === "user" || k === "result" ||
+          k === "timeline_v2" || k === "timeline" || k === "instructions" || k === "addEntries" ||
+          k === "search_by_raw_query" || k === "search_timeline" || k === "threaded_conversation_with_injections_v2" ||
+          k === "list" || k === "explore_page" || k === "body" || k === "initialTimeline" ||
+          k === "entries" || k === "content" || k === "items") {
+        if (stripPromotedFromGraphql(obj[k], depth + 1)) changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function findVirtualizerForCell(cell) {
+    const parent = cell && cell.parentElement;
+    if (!parent) return null;
+    const fk = Object.keys(parent).find((k) => k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$"));
+    let cur = fk ? parent[fk] : null;
+    for (let i = 0; i < 12 && cur; i++) {
+      const p = cur.memoizedProps;
+      if (p && p.virtualizer && typeof p.virtualizer === "object") {
+        return p.virtualizer;
+      }
+      cur = cur.return;
+    }
+    return null;
+  }
 
   function cacheSet(key, val) {
     if (!key || !val) return;
@@ -99,12 +194,28 @@
           const reqUrl = typeof input === "string" ? input : (input && input.url) || "";
           if (reqUrl.includes("video.twimg.com")) recordMediaUrl(reqUrl);
           const p = origFetch.apply(this, arguments);
-          if (/\/i\/api\/graphql\/.*(?:Tweet|Timeline|Home|UserTweets|Search)/i.test(reqUrl)) {
-            p.then((res) => {
+          if (isTimelineGraphqlUrl(reqUrl)) {
+            return p.then(async (res) => {
               try {
-                if (res && res.ok) res.clone().json().then((j) => scanGraphqlMedia(j, 0)).catch(() => {});
-              } catch (e) { void e; }
-            }).catch(() => {});
+                if (!res || !res.ok) return res;
+                const clone = res.clone();
+                const j = await clone.json();
+                scanGraphqlMedia(j, 0);
+                if (xAdBlockEnabled && stripPromotedFromGraphql(j, 0)) {
+                  const headers = new Headers(res.headers);
+                  headers.delete("content-length");
+                  headers.delete("content-encoding");
+                  return new Response(JSON.stringify(j), {
+                    status: res.status,
+                    statusText: res.statusText,
+                    headers
+                  });
+                }
+                return res;
+              } catch (e) {
+                return res;
+              }
+            });
           }
           return p;
         } catch (e) {
@@ -114,16 +225,81 @@
     }
   } catch (e) { void e; }
 
-  // XMLHttpRequest interceptor (video.js / hls.js XHR istekleri)
+  // XMLHttpRequest interceptor (video.js / hls.js + X GraphQL XHR istekleri)
   try {
     const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    const origRespDesc = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, "response");
+    const origTextDesc = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, "responseText");
+
+    function processGraphqlXhrResponse(xhr) {
+      if (xhr.__geminiXhrProcessed) return xhr.__geminiXhrResult;
+      xhr.__geminiXhrProcessed = true;
+      xhr.__geminiXhrResult = null;
+      try {
+        if (xhr.readyState !== 4 || xhr.status < 200 || xhr.status >= 300) return null;
+        const rt = xhr.responseType;
+        if (rt && rt !== "text" && rt !== "json") return null;
+        let parsed = null;
+        if (rt === "json") {
+          const rawObj = origRespDesc && origRespDesc.get ? origRespDesc.get.call(xhr) : null;
+          if (!rawObj || typeof rawObj !== "object") return null;
+          parsed = rawObj;
+        } else {
+          const rawText = origTextDesc && origTextDesc.get ? origTextDesc.get.call(xhr) : "";
+          if (!rawText || typeof rawText !== "string") return null;
+          parsed = JSON.parse(rawText);
+        }
+        scanGraphqlMedia(parsed, 0);
+        if (xAdBlockEnabled && stripPromotedFromGraphql(parsed, 0)) {
+          xhr.__geminiXhrResult = {
+            modified: true,
+            json: parsed,
+            text: JSON.stringify(parsed)
+          };
+        }
+      } catch (e) { void e; }
+      return xhr.__geminiXhrResult;
+    }
+
     XMLHttpRequest.prototype.open = function (method, url) {
       try {
-        if (typeof url === "string" && url.includes("video.twimg.com")) {
-          recordMediaUrl(url);
+        const sUrl = typeof url === "string" ? url : String(url || "");
+        this.__geminiReqUrl = sUrl;
+        this.__geminiXhrProcessed = false;
+        this.__geminiXhrResult = null;
+        if (sUrl.includes("video.twimg.com")) {
+          recordMediaUrl(sUrl);
         }
       } catch (e) { void e; }
       return origOpen.apply(this, arguments);
+    };
+
+    XMLHttpRequest.prototype.send = function () {
+      try {
+        if (isTimelineGraphqlUrl(this.__geminiReqUrl) && !this.__geminiXhrHooked && origRespDesc && origTextDesc) {
+          this.__geminiXhrHooked = true;
+          Object.defineProperty(this, "responseText", {
+            configurable: true,
+            get: function () {
+              const processed = processGraphqlXhrResponse(this);
+              if (processed && processed.modified) return processed.text;
+              return origTextDesc.get.call(this);
+            }
+          });
+          Object.defineProperty(this, "response", {
+            configurable: true,
+            get: function () {
+              const processed = processGraphqlXhrResponse(this);
+              if (processed && processed.modified) {
+                return this.responseType === "json" ? processed.json : processed.text;
+              }
+              return origRespDesc.get.call(this);
+            }
+          });
+        }
+      } catch (e) { void e; }
+      return origSend.apply(this, arguments);
     };
   } catch (e) { void e; }
 
@@ -148,7 +324,7 @@
   }
 
   function inspectReactVideoProps(videoEl) {
-    const vc = videoEl.closest('[data-testid="videoComponent"]') || videoEl.closest('[data-testid="videoPlayer"]') || videoEl.parentElement;
+    const vc = videoEl.closest('[data-testid="videoComponent"], [data-testid="videoPlayer"], .aspect-video, article[data-testid="tweet"]') || videoEl.parentElement;
     const posterMediaId = extractMediaId(videoEl.getAttribute("poster") || "");
     const out = {
       mediaId: posterMediaId,
@@ -206,6 +382,29 @@
 
   window.addEventListener("message", (event) => {
     if (event.source !== window || !event.data) return;
+    if (event.data.type === "GEMINI_X_ADBLOCK_CONFIG") {
+      xAdBlockEnabled = !!event.data.enabled;
+      return;
+    }
+    if (event.data.type === "GEMINI_X_VIRTUALIZER_RESIZE" && event.data.token) {
+      try {
+        const cell = document.querySelector(`[data-gemini-ad-token="${CSS.escape(String(event.data.token))}"]`);
+        if (!cell) return;
+        const v = findVirtualizerForCell(cell);
+        if (!v) return;
+        if (event.data.remeasure) {
+          if (typeof v.measureElement === "function") v.measureElement(cell);
+          else if (typeof v.measure === "function") v.measure();
+        } else {
+          const idxAttr = cell.getAttribute("data-index");
+          const idx = idxAttr != null ? Number(idxAttr) : (typeof v.indexFromElement === "function" ? v.indexFromElement(cell) : -1);
+          if (typeof idx === "number" && !Number.isNaN(idx) && idx >= 0 && typeof v.resizeItem === "function") {
+            v.resizeItem(idx, Number(event.data.height) || 0);
+          }
+        }
+      } catch (e) { void e; }
+      return;
+    }
     if (event.data.type !== "GEMINI_X_VIDEO_QUERY") return;
     const { reqId, token } = event.data;
     try {

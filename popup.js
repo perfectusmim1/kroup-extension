@@ -349,7 +349,7 @@ function ensurePanelInit(tabId) {
 // STORAGE UTILITIES
 function getSettings() {
   return new Promise((resolve) => {
-    chrome.storage.local.get(["apiKey", "modelName", "modelMode", "popupTheme", "selectionTranslationEnabled", "selectionSearchEnabled", "visualMenuEnabled", "imageTranslateBtnPos", "imageTranslateTargetLang", "searchMode", "selectionTranslateMode", "inlineTargetLang", "xTranslationEnabled", "xVideoTranslateEnabled", "xAutoTranslateEnabled", "xCacheEnabled", "xTargetLang", "piDisablerEnabled", "thinkingLevel", "geminiSpeedupEnabled", "geminiHideNotebooksEnabled", "geminiHideUpgradeEnabled", "useMultiKeys", "geminiApiKeys", "transSource", "transTarget", "separateTranslationEngine", "translationProvider", "deeplApiKey"], (result) => {
+    chrome.storage.local.get(["apiKey", "modelName", "modelMode", "popupTheme", "selectionTranslationEnabled", "selectionSearchEnabled", "visualMenuEnabled", "imageTranslateBtnPos", "imageTranslateTargetLang", "searchMode", "selectionTranslateMode", "inlineTargetLang", "xTranslationEnabled", "xVideoTranslateEnabled", "xAutoTranslateEnabled", "xCacheEnabled", "xAdBlockEnabled", "xTargetLang", "piDisablerEnabled", "thinkingLevel", "geminiSpeedupEnabled", "geminiHideNotebooksEnabled", "geminiHideUpgradeEnabled", "useMultiKeys", "geminiApiKeys", "transSource", "transTarget", "separateTranslationEngine", "translationProvider", "deeplApiKey"], (result) => {
       resolve({
         separateTranslationEngine: !!result.separateTranslationEngine,
         translationProvider: (result.translationProvider === "deepl" || result.translationProvider === "google") ? result.translationProvider : "google",
@@ -370,6 +370,7 @@ function getSettings() {
         xVideoTranslateEnabled: result.xVideoTranslateEnabled !== false,
         xAutoTranslateEnabled: !!result.xAutoTranslateEnabled,
         xCacheEnabled: result.xCacheEnabled !== false,
+        xAdBlockEnabled: result.xAdBlockEnabled !== false,
         xTargetLang: result.xTargetLang || "tr",
         piDisablerEnabled: result.piDisablerEnabled !== false,
         thinkingLevel: result.thinkingLevel || "MINIMAL",
@@ -1042,6 +1043,8 @@ function initSettingsUI(settings) {
   });
 
   document.getElementById("settings-x-translate").checked = settings.xTranslationEnabled;
+  const xAdBlockEl = document.getElementById("settings-x-adblock");
+  if (xAdBlockEl) xAdBlockEl.checked = settings.xAdBlockEnabled !== false;
   const xVidEl = document.getElementById("settings-x-video-translate");
   if (xVidEl) xVidEl.checked = settings.xVideoTranslateEnabled !== false;
   document.getElementById("settings-x-auto-translate").checked = settings.xAutoTranslateEnabled;
@@ -1228,6 +1231,7 @@ function setupSettingsActions() {
     const selectionTranslateMode = document.getElementById("settings-select-translate-mode").value;
     const inlineTargetLang = document.getElementById("settings-inline-target-lang").value;
     const xTranslationEnabled = document.getElementById("settings-x-translate").checked;
+    const xAdBlockEnabled = document.getElementById("settings-x-adblock") ? document.getElementById("settings-x-adblock").checked : true;
     const xVideoTranslateEnabled = document.getElementById("settings-x-video-translate") ? document.getElementById("settings-x-video-translate").checked : true;
     const xAutoTranslateEnabled = document.getElementById("settings-x-auto-translate").checked;
     const xCacheEnabled = document.getElementById("settings-x-cache").checked;
@@ -1279,6 +1283,7 @@ function setupSettingsActions() {
       selectionTranslateMode,
       inlineTargetLang,
       xTranslationEnabled,
+      xAdBlockEnabled,
       xVideoTranslateEnabled,
       xAutoTranslateEnabled,
       xCacheEnabled,
@@ -1352,6 +1357,7 @@ function setupSettingsActions() {
       updateCustomSelectUI("settings-inline-target-lang");
     }
     document.getElementById("settings-x-translate").checked = true;
+    if (document.getElementById("settings-x-adblock")) document.getElementById("settings-x-adblock").checked = true;
     if (document.getElementById("settings-x-video-translate")) document.getElementById("settings-x-video-translate").checked = true;
     document.getElementById("settings-x-auto-translate").checked = false;
     document.getElementById("settings-x-cache").checked = true;
@@ -1387,6 +1393,7 @@ function setupSettingsActions() {
       selectionTranslateMode: "bubble",
       inlineTargetLang: "tr",
       xTranslationEnabled: true,
+      xAdBlockEnabled: true,
       xVideoTranslateEnabled: true,
       xAutoTranslateEnabled: false,
       xCacheEnabled: true,
@@ -1450,6 +1457,7 @@ function setupSettingsActions() {
         selectionTranslateMode: document.getElementById("settings-select-translate-mode").value,
         inlineTargetLang: document.getElementById("settings-inline-target-lang").value,
         xTranslationEnabled: document.getElementById("settings-x-translate").checked,
+        xAdBlockEnabled: document.getElementById("settings-x-adblock") ? document.getElementById("settings-x-adblock").checked : true,
         xVideoTranslateEnabled: document.getElementById("settings-x-video-translate") ? document.getElementById("settings-x-video-translate").checked : true,
         xAutoTranslateEnabled: document.getElementById("settings-x-auto-translate").checked,
         xCacheEnabled: document.getElementById("settings-x-cache").checked,

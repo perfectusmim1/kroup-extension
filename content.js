@@ -79,6 +79,7 @@
   let xVideoTranslateEnabled = true;
   let xAutoTranslateEnabled = false;
   let xCacheEnabled = true;
+  let xAdBlockEnabled = true;
   let xTargetLang = "tr";
   let xUiTheme = "light";
   let piDisablerEnabled = true;
@@ -92,7 +93,7 @@
   const isGemini = window.location.hostname.includes("gemini.google.com");
 
   // Load settings from local storage
-  chrome.storage.local.get(["selectionTranslationEnabled", "selectionSearchEnabled", "searchMode", "selectionTranslateMode", "inlineTargetLang", "xTranslationEnabled", "xVideoTranslateEnabled", "xAutoTranslateEnabled", "xCacheEnabled", "xTargetLang", "piDisablerEnabled", "geminiSpeedupEnabled", "geminiHideNotebooksEnabled", "geminiHideUpgradeEnabled", "translatorTargetLang", "popupTheme", "imageTranslateBtnPos", "imageTranslateTargetLang"], (result) => {
+  chrome.storage.local.get(["selectionTranslationEnabled", "selectionSearchEnabled", "searchMode", "selectionTranslateMode", "inlineTargetLang", "xTranslationEnabled", "xVideoTranslateEnabled", "xAutoTranslateEnabled", "xCacheEnabled", "xAdBlockEnabled", "xTargetLang", "piDisablerEnabled", "geminiSpeedupEnabled", "geminiHideNotebooksEnabled", "geminiHideUpgradeEnabled", "translatorTargetLang", "popupTheme", "imageTranslateBtnPos", "imageTranslateTargetLang"], (result) => {
     selectionTranslationEnabled = result.selectionTranslationEnabled !== false;
     selectionSearchEnabled = result.selectionSearchEnabled !== false;
     searchMode = result.searchMode || "tab";
@@ -102,6 +103,7 @@
     xVideoTranslateEnabled = result.xVideoTranslateEnabled !== false;
     xAutoTranslateEnabled = !!result.xAutoTranslateEnabled;
     xCacheEnabled = result.xCacheEnabled !== false;
+    xAdBlockEnabled = result.xAdBlockEnabled !== false;
     xTargetLang = result.xTargetLang || "tr";
     piDisablerEnabled = result.piDisablerEnabled !== false;
     geminiSpeedupEnabled = result.geminiSpeedupEnabled !== false;
@@ -124,6 +126,10 @@
       setSelectValue(targetSelect, savedTranslatorTargetLang);
     }
 
+    if (isX) {
+      syncXAdBlockConfig(xAdBlockEnabled);
+      if (xAdBlockEnabled) initXAdBlock();
+    }
     if (isX && xTranslationEnabled) {
       loadPersistentXCache(() => {
         initXTranslation();
@@ -209,6 +215,14 @@
     }
     if (changes.xCacheEnabled) {
       xCacheEnabled = changes.xCacheEnabled.newValue !== false;
+    }
+    if (changes.xAdBlockEnabled) {
+      xAdBlockEnabled = changes.xAdBlockEnabled.newValue !== false;
+      if (isX) {
+        syncXAdBlockConfig(xAdBlockEnabled);
+        if (xAdBlockEnabled) initXAdBlock();
+        else stopXAdBlock();
+      }
     }
     if (changes.xTranslationPersistentCache) {
       syncMemoryCacheFromStorage(changes.xTranslationPersistentCache.newValue);
@@ -2311,8 +2325,7 @@
             xPendingCacheApply.delete(t);
             try {
               // DOM node may have been recycled for another tweet while waiting
-              const cur = t.querySelector('a[href*="/status/"]');
-              const curId = cur ? normalizeStatusId(cur.getAttribute("href")) : null;
+              const curId = getXStatusIdFromTweet(t);
               if (curId === p.statusId) applyCachedTranslation(t, p.statusId, p.btn);
             } catch (e) {}
           } else {
@@ -2416,6 +2429,133 @@
     if (!href) return null;
     const match = href.match(/(\/[^\/]+\/status\/\d+)/);
     return match ? match[1] : href.split('?')[0];
+  }
+
+  function isEmbeddedXTweetNode(el) {
+    return !!(el && el.closest && el.closest('[data-slot="embedded-tweet-frame"], .embedded-tweet'));
+  }
+
+  function isXTweetTextElement(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE || el.tagName !== "DIV") return false;
+    if (isEmbeddedXTweetNode(el)) return false;
+    if (el.matches('div[data-testid="tweetText"]')) return true;
+    return el.hasAttribute("lang") && el.getAttribute("dir") === "auto" &&
+      (el.classList.contains("letterforms-chirp") || el.classList.contains("whitespace-pre-wrap"));
+  }
+
+  function findXTweetTextEl(tweetElement) {
+    if (!tweetElement || !tweetElement.querySelectorAll) return null;
+    const legacy = tweetElement.querySelectorAll('div[data-testid="tweetText"]');
+    for (const el of legacy) {
+      if (!isEmbeddedXTweetNode(el) && el.closest('article[data-testid="tweet"]') === tweetElement) {
+        return el;
+      }
+    }
+    const candidates = tweetElement.querySelectorAll('div[lang][dir="auto"]');
+    for (const el of candidates) {
+      if (isEmbeddedXTweetNode(el)) continue;
+      if (el.closest('article[data-testid="tweet"]') !== tweetElement) continue;
+      if (el.classList.contains("letterforms-chirp") || el.classList.contains("whitespace-pre-wrap")) {
+        return el;
+      }
+    }
+    for (const el of candidates) {
+      if (isEmbeddedXTweetNode(el)) continue;
+      if (el.closest('article[data-testid="tweet"]') !== tweetElement) continue;
+      if (el.closest('[data-testid="card.wrapper"]')) continue;
+      return el;
+    }
+    const chirpFallback = tweetElement.querySelectorAll('div.letterforms-chirp[dir="auto"]');
+    for (const el of chirpFallback) {
+      if (!isEmbeddedXTweetNode(el) && el.closest('article[data-testid="tweet"]') === tweetElement) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  function containsXTweetTextElement(node) {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
+    if (isXTweetTextElement(node)) return true;
+    if (!node.querySelectorAll) return false;
+    if (node.querySelector('div[data-testid="tweetText"]')) return true;
+    const divs = node.querySelectorAll('div[lang][dir="auto"], div.letterforms-chirp[dir="auto"]');
+    for (const d of divs) {
+      if (isXTweetTextElement(d)) return true;
+    }
+    return false;
+  }
+
+  function findXStatusLink(tweetElement) {
+    if (!tweetElement || !tweetElement.querySelectorAll) return null;
+    const links = tweetElement.querySelectorAll('a[href*="/status/"]');
+    let fallback = null;
+    for (const a of links) {
+      if (isEmbeddedXTweetNode(a)) continue;
+      if (a.closest('article[data-testid="tweet"]') !== tweetElement) continue;
+      if (a.getAttribute("aria-hidden") === "true") continue;
+      const href = a.getAttribute("href") || "";
+      if (/\/status\/\d+\/?(?:$|\?)/.test(href)) return a;
+      if (!fallback) fallback = a;
+    }
+    return fallback;
+  }
+
+  function getXStatusIdFromTweet(tweetElement) {
+    const link = findXStatusLink(tweetElement);
+    if (link) return normalizeStatusId(link.getAttribute("href"));
+    const holder = tweetElement && tweetElement.closest ? tweetElement.closest('[data-href*="/status/"]') : null;
+    return holder ? normalizeStatusId(holder.getAttribute("data-href")) : null;
+  }
+
+  function findXHeaderTimeLink(tweetElement) {
+    if (!tweetElement || !tweetElement.querySelectorAll) return null;
+    // 1) Legacy <a href=".../status/..."><time>...</time></a>
+    const times = tweetElement.querySelectorAll('a[href*="/status/"] time');
+    for (const t of times) {
+      if (isEmbeddedXTweetNode(t)) continue;
+      if (t.closest && t.closest('article[data-testid="tweet"]') === tweetElement) {
+        return t.closest("a");
+      }
+    }
+    // 2) New X timeline/reply header (.x-middot-group or [data-testid="User-Name"])
+    const headerScope = tweetElement.querySelector('.x-middot-group') || tweetElement.querySelector('[data-testid="User-Name"]');
+    if (headerScope) {
+      const links = headerScope.querySelectorAll('a[href*="/status/"]');
+      for (const a of links) {
+        if (isEmbeddedXTweetNode(a)) continue;
+        if (a.closest('article[data-testid="tweet"]') !== tweetElement) continue;
+        if (a.getAttribute("aria-hidden") === "true") continue;
+        const href = a.getAttribute("href") || "";
+        if (/\/status\/\d+\/?(?:$|\?)/.test(href) && (a.textContent || "").trim()) {
+          return a;
+        }
+      }
+    }
+    // 3) New X focal/detail post timestamp ("19:19 · 9 Ara 2026")
+    const allLinks = tweetElement.querySelectorAll('a[href*="/status/"]');
+    for (const a of allLinks) {
+      if (isEmbeddedXTweetNode(a)) continue;
+      if (a.closest('article[data-testid="tweet"]') !== tweetElement) continue;
+      if (a.getAttribute("aria-hidden") === "true") continue;
+      const href = a.getAttribute("href") || "";
+      const txt = (a.textContent || "").trim();
+      if (/\/status\/\d+\/?(?:$|\?)/.test(href) && txt && txt.length <= 45) {
+        return a;
+      }
+    }
+    return null;
+  }
+
+  function getCleanXTweetText(textEl) {
+    if (!textEl) return "";
+    try {
+      const clone = textEl.cloneNode(true);
+      clone.querySelectorAll('button, script, style, [data-testid="tweet-text-show-more-link"]').forEach(n => n.remove());
+      return (clone.textContent || "").trim();
+    } catch (e) {
+      return (textEl.innerText || "").trim();
+    }
   }
 
   function initXTranslation() {
@@ -2784,14 +2924,12 @@
         if (!tweet) return;
 
         setTimeout(() => {
-          const statusLink = tweet.querySelector('a[href*="/status/"]');
-          if (!statusLink) return;
-          const statusId = normalizeStatusId(statusLink.getAttribute("href"));
-          if (!hasXTranslationCache(statusId)) return;
+          const statusId = getXStatusIdFromTweet(tweet);
+          if (!statusId || !hasXTranslationCache(statusId)) return;
 
           const wrapper = tweet.querySelector(`.gemini-x-wrapper[data-status-id="${CSS.escape(statusId)}"]`);
           const geminiBtn = wrapper ? wrapper.querySelector(".gemini-x-translate-btn") : null;
-          const textEl = tweet.querySelector('div[data-testid="tweetText"]');
+          const textEl = findXTweetTextEl(tweet);
           if (!textEl) return;
 
           if (geminiBtn) {
@@ -2857,20 +2995,20 @@
           if (mutation.type === 'childList') {
             const target = mutation.target;
             // Detect changes within tweetText containers or their parents
-            if (target.matches && (target.matches('div[data-testid="tweetText"]') || target.querySelector && target.querySelector('div[data-testid="tweetText"]'))) {
+            if (isXTweetTextElement(target) || containsXTweetTextElement(target)) {
               // Our own wrapper sits next to tweetText inside the same parent;
               // the parent trivially "contains tweetText" even when only our
               // button was added -> verify a real tweetText node changed.
               let realChange = false;
               mutation.addedNodes.forEach((n) => {
                 if (n.nodeType !== Node.ELEMENT_NODE) return;
-                if (n.matches && (n.matches('div[data-testid="tweetText"]') || n.querySelector('div[data-testid="tweetText"]'))) realChange = true;
+                if (containsXTweetTextElement(n)) realChange = true;
               });
               mutation.removedNodes.forEach((n) => {
                 if (n.nodeType !== Node.ELEMENT_NODE) return;
-                if (n.matches && (n.matches('div[data-testid="tweetText"]') || n.querySelector('div[data-testid="tweetText"]'))) realChange = true;
+                if (containsXTweetTextElement(n)) realChange = true;
               });
-              if (realChange || (target.matches && target.matches('div[data-testid="tweetText"]'))) {
+              if (realChange || isXTweetTextElement(target)) {
                 hasTweetTextChange = true;
                 break;
               }
@@ -2879,11 +3017,11 @@
             // Also check added nodes for tweetText
             for (const node of mutation.addedNodes) {
               if (node.nodeType === Node.ELEMENT_NODE) {
-                if (node.matches && node.matches('div[data-testid="tweetText"]')) {
+                if (isXTweetTextElement(node)) {
                   hasTweetTextChange = true;
                   break;
                 }
-                if (node.querySelector && node.querySelector('div[data-testid="tweetText"]') && !isOwnXMutationNode(node)) {
+                if (containsXTweetTextElement(node) && !isOwnXMutationNode(node)) {
                   // An added article containing tweetText counts; a bare
                   // wrapper containing no tweetText does not (filtered above).
                   if (node.matches('article[data-testid="tweet"]') || node.querySelector('article[data-testid="tweet"]')) {
@@ -2902,23 +3040,19 @@
           // Reset __geminiCacheApplied flags on affected tweets so cache can re-apply
           const allTweets = document.querySelectorAll('article[data-testid="tweet"]');
           allTweets.forEach(tweet => {
-            const textEl = tweet.querySelector('div[data-testid="tweetText"]');
+            const textEl = findXTweetTextEl(tweet);
             if (textEl && textEl.__geminiCacheApplied) {
               // Check if the text content has changed from what we applied
               // If so, the DOM was rebuilt and we need to re-apply
-              const statusLink = tweet.querySelector('a[href*="/status/"]');
-              if (statusLink) {
-                const sid = normalizeStatusId(statusLink.getAttribute("href"));
-                if (hasXTranslationCache(sid)) {
-                  const cached = getXTranslationCache(sid);
-                  const currentText = collectTweetTextNodes(textEl).map(n => n.textContent).join("");
-                  const cachedOriginal = cached.translatedNodes.map(c => c.original).join("");
-                  const cachedTranslated = cached.translatedNodes.map(c => c.translated).join("");
-                  
-                  // If current text matches original (not translated), DOM was rebuilt
-                  if (currentText.trim() !== cachedTranslated.trim()) {
-                    delete textEl.__geminiCacheApplied;
-                  }
+              const sid = getXStatusIdFromTweet(tweet);
+              if (sid && hasXTranslationCache(sid)) {
+                const cached = getXTranslationCache(sid);
+                const currentText = collectTweetTextNodes(textEl).map(n => n.textContent).join("");
+                const cachedTranslated = cached.translatedNodes.map(c => c.translated).join("");
+
+                // If current text differs from translated, DOM was rebuilt
+                if (currentText.trim() !== cachedTranslated.trim()) {
+                  delete textEl.__geminiCacheApplied;
                 }
               }
             }
@@ -3007,7 +3141,7 @@
         const nb = findNativeTranslateButton(tweet);
         if (nb && nb.style.display === "none") nb.style.display = "";
       } catch (e) {}
-      const textEl = tweet.querySelector('div[data-testid="tweetText"]');
+      const textEl = findXTweetTextEl(tweet);
       if (textEl) {
         delete textEl.__geminiCacheApplied;
       }
@@ -3032,14 +3166,21 @@
       "orijinali göster",
       "orijinali goster"
     ];
-    const querySelectors = ['span', 'button', '[role="button"]'];
+    const querySelectors = ['button', '[role="button"]', 'span'];
     for (const sel of querySelectors) {
       const elements = tweetElement.querySelectorAll(sel);
       for (const el of elements) {
-        if (el.closest(".gemini-x-wrapper")) continue;
+        if (el.closest(".gemini-x-wrapper") || isEmbeddedXTweetNode(el)) continue;
+        if (el.closest('article[data-testid="tweet"]') !== tweetElement) continue;
         const text = (el.textContent || "").trim().toLowerCase();
-        if (!text || text.length > 40) continue;
+        if (!text || text.length > 45) continue;
         if (matchPhrases.some(phrase => text === phrase || text.startsWith(phrase))) {
+          if (el.tagName === "SPAN") {
+            const parentBtn = el.closest('button, [role="button"]');
+            if (parentBtn && !parentBtn.closest(".gemini-x-wrapper") && (parentBtn.textContent || "").trim().length <= 50) {
+              return parentBtn;
+            }
+          }
           return el;
         }
       }
@@ -3087,7 +3228,7 @@
     const cached = getXTranslationCache(statusId);
     if (!cached) return false;
 
-    const textEl = tweetElement.querySelector('div[data-testid="tweetText"]');
+    const textEl = findXTweetTextEl(tweetElement);
     if (!textEl) return false;
 
     // CRITICAL: never start/stack work while a translation is already
@@ -3184,7 +3325,7 @@
 
   // Re-translate when text has expanded (e.g. "Show more" was clicked)
   function retranslateExpanded(tweetElement, buttonElement, statusId) {
-    const textEl = tweetElement.querySelector('div[data-testid="tweetText"]');
+    const textEl = findXTweetTextEl(tweetElement);
     if (!textEl) return;
     if (textEl.__geminiRetranslating) return;
 
@@ -3372,16 +3513,7 @@
       cur = tweet.querySelector('.gemini-x-reply-btn-header[data-status-id="' + CSS.escape(statusId) + '"]');
     } catch (e) { cur = null; }
     if (cur && cur.isConnected) return true;
-    let timeLink = null;
-    try {
-      const times = tweet.querySelectorAll('a[href*="/status/"] time');
-      for (const t of times) {
-        if (t.closest && t.closest('article[data-testid="tweet"]') === tweet) {
-          timeLink = t.closest("a");
-          break;
-        }
-      }
-    } catch (e) { timeLink = null; }
+    const timeLink = findXHeaderTimeLink(tweet);
     if (!timeLink || !timeLink.parentNode) return false;
     const sep = buildGeminiXSep();
     sep.classList.add("gemini-x-sep-header");
@@ -3412,18 +3544,22 @@
 
   function getXArticleAuthor(article) {
     try {
-      const box = article.querySelector('div[data-testid="User-Name"]');
-      if (!box) return "";
-      const m = (box.textContent || "").match(/@[\w_]+/);
+      const box = article.querySelector('.x-middot-group') || article.querySelector('div[data-testid="User-Name"]') || article;
+      const clone = box.cloneNode(true);
+      clone.querySelectorAll('script, style').forEach(n => n.remove());
+      const txt = clone.textContent || "";
+      const m = txt.match(/@[\w_]+/);
       if (m) return m[0];
-      return (box.textContent || "").trim().split("\n")[0].slice(0, 60);
+      return txt.trim().split("\n")[0].slice(0, 60);
     } catch (e) { return ""; }
   }
 
   function getXArticleText(article) {
     try {
-      const t = article.querySelector('div[data-testid="tweetText"]');
-      return t ? ((t.innerText || "").trim()) : "";
+      const t = findXTweetTextEl(article);
+      if (t) return getCleanXTweetText(t);
+      const q = article.querySelector('[data-slot="embedded-tweet-frame"] div[lang][dir="auto"], .embedded-tweet div[lang][dir="auto"]');
+      return q ? getCleanXTweetText(q) : "";
     } catch (e) { return ""; }
   }
 
@@ -3575,10 +3711,18 @@
       ? onlyTweets.filter(t => t && t.isConnected)
       : document.querySelectorAll('article[data-testid="tweet"]');
     tweets.forEach(tweet => {
+      // Skip sponsored/ad tweets when X AdBlock is active
+      if (xAdBlockEnabled) {
+        const adCell = tweet.closest('[data-testid="cellInnerDiv"]') || tweet;
+        if (isSponsoredXCell(adCell)) {
+          hideSponsoredXCell(adCell);
+          return;
+        }
+      }
+
       // Find status link for unique identifier to handle virtual scroll recycling
-      const statusLink = tweet.querySelector('a[href*="/status/"]');
-      if (!statusLink) return;
-      const statusId = normalizeStatusId(statusLink.getAttribute("href"));
+      const statusId = getXStatusIdFromTweet(tweet);
+      if (!statusId) return;
 
       // Cleanup recycled wrappers/cards if this DOM node is reused for a different tweet
       // (safeRemove: X'e ait düğüm varsa önce yerine iade edilir, asla silinmez)
@@ -3630,7 +3774,7 @@
         // (this handles "Show more" which rebuilds tweetText DOM but keeps the wrapper)
         const geminiBtn = existingWrapper.querySelector(".gemini-x-translate-btn");
         if (geminiBtn && hasXTranslationCache(statusId)) {
-          const textEl = tweet.querySelector('div[data-testid="tweetText"]');
+          const textEl = findXTweetTextEl(tweet);
           if (textEl && !textEl.__geminiCacheApplied) {
             // Respect an explicit "show original" restore by the user, but auto-apply
             // on fresh buttons or when a translation is expected to be visible.
@@ -3669,7 +3813,7 @@
         } catch (e) { textElFallbackAppend(); }
 
         function textElFallbackAppend() {
-          const textEl = tweet.querySelector('div[data-testid="tweetText"]');
+          const textEl = findXTweetTextEl(tweet);
           if (textEl && textEl.parentNode) textEl.parentNode.insertBefore(wrapper, textEl.nextSibling);
         }
 
@@ -3696,7 +3840,7 @@
           applyCachedWhenVisible(tweet, geminiBtn, statusId);
         } else if (xAutoTranslateEnabled) {
           // Auto-translate if enabled and language differs
-          const textEl = tweet.querySelector('div[data-testid="tweetText"]');
+          const textEl = findXTweetTextEl(tweet);
           if (textEl) {
             const tweetLang = textEl.getAttribute("lang");
             if (tweetLang && isDifferentLang(tweetLang, xTargetLang)) {
@@ -3705,16 +3849,13 @@
           }
         }
       } else {
-        const textEl = tweet.querySelector('div[data-testid="tweetText"]');
+        const textEl = findXTweetTextEl(tweet);
+        tweet.dataset.geminiStatusId = statusId;
+        const headerOk = ensureHeaderReplyButton(tweet, statusId);
         if (textEl) {
           const tweetLang = textEl.getAttribute("lang");
-          if (!tweetLang) {
-            return;
-          }
           const hasCached = hasXTranslationCache(statusId);
-          const needTranslate = hasCached || isDifferentLang(tweetLang, xTargetLang);
-          tweet.dataset.geminiStatusId = statusId;
-          const headerOk = ensureHeaderReplyButton(tweet, statusId);
+          const needTranslate = hasCached || (tweetLang && isDifferentLang(tweetLang, xTargetLang));
           if (needTranslate) {
             const geminiBtn = buildGeminiXButton();
             const wrapper = document.createElement("div");
@@ -3741,7 +3882,7 @@
             });
             if (hasCached) {
               applyCachedWhenVisible(tweet, geminiBtn, statusId);
-            } else if (xAutoTranslateEnabled && isDifferentLang(tweetLang, xTargetLang)) {
+            } else if (xAutoTranslateEnabled && tweetLang && isDifferentLang(tweetLang, xTargetLang)) {
               observeTweetForAutoTranslate(tweet, geminiBtn);
             }
           } else if (!headerOk) {
@@ -3775,10 +3916,10 @@
         const parent = node.parentElement;
         if (!parent) return NodeFilter.FILTER_REJECT;
         const tag = parent.tagName.toLowerCase();
-        // Skip script/style
-        if (tag === "script" || tag === "style") return NodeFilter.FILTER_REJECT;
-        // Skip the "Show more" / "Daha fazla göster" link itself
-        if (parent.closest && parent.closest('[data-testid="tweet-text-show-more-link"]')) return NodeFilter.FILTER_REJECT;
+        // Skip script/style/button
+        if (tag === "script" || tag === "style" || tag === "button") return NodeFilter.FILTER_REJECT;
+        // Skip the "Show more" / "Daha fazla göster" link or button itself
+        if (parent.closest && parent.closest('button, [data-testid="tweet-text-show-more-link"]')) return NodeFilter.FILTER_REJECT;
         // Only include nodes with actual translatable text
         const text = node.textContent;
         if (!text || text.trim().length === 0) return NodeFilter.FILTER_REJECT;
@@ -3797,7 +3938,7 @@
   }
 
   function handleXTranslateClick(tweetElement, buttonElement) {
-    const textEl = tweetElement.querySelector('div[data-testid="tweetText"]');
+    const textEl = findXTweetTextEl(tweetElement);
     if (!textEl) return;
 
     // Ignore clicks while any translation is already running on this tweet
@@ -3805,8 +3946,7 @@
     if (textEl.__geminiRetranslating) return;
 
     // Find statusId for cache key
-    const statusLink = tweetElement.querySelector('a[href*="/status/"]');
-    const statusId = statusLink ? normalizeStatusId(statusLink.getAttribute("href")) : null;
+    const statusId = getXStatusIdFromTweet(tweetElement);
 
     // Check if we are in restore/toggle mode
     if (buttonElement.dataset.translated === "true") {
@@ -3963,6 +4103,149 @@
         });
       });
     }
+  }
+
+  // ==========================================
+  // X (TWITTER) SPONSORED / AD BLOCKER
+  // ==========================================
+  let xAdObserver = null;
+  let xAdTokenSeq = 0;
+
+  function syncXAdBlockConfig(enabled) {
+    if (!isX) return;
+    try { localStorage.setItem("__geminiXAdBlock", enabled ? "1" : "0"); } catch (e) {}
+    try { window.postMessage({ type: "GEMINI_X_ADBLOCK_CONFIG", enabled: !!enabled }, "*"); } catch (e) {}
+  }
+
+  function isSponsoredXCell(cell) {
+    if (!cell || !cell.isConnected) return false;
+    if (cell.querySelector('[data-testid="placementTracking"]')) return true;
+    const article = cell.matches && cell.matches('article[data-testid="tweet"]')
+      ? cell
+      : (cell.querySelector ? cell.querySelector('article[data-testid="tweet"]') : null);
+    const scope = article || cell;
+
+    // Paid ad links carry twclid tracking parameter outside embedded/quoted tweets
+    const twclidLinks = scope.querySelectorAll('a[href*="twclid="]');
+    for (const a of twclidLinks) {
+      if (!isEmbeddedXTweetNode(a)) return true;
+    }
+
+    // Explicit ad/promoted badges outside tweet text, quoted tweets, and author handle/name links
+    const tweetTextEl = article ? findXTweetTextEl(article) : null;
+    const candidates = scope.querySelectorAll("a, span, div");
+    for (const el of candidates) {
+      if (isEmbeddedXTweetNode(el)) continue;
+      if (tweetTextEl && tweetTextEl.contains(el)) continue;
+      if (el.closest("script, style, .gemini-x-wrapper")) continue;
+      if (el.tagName !== "A" && el.children.length > 0) continue;
+      if (el.tagName === "A") {
+        const href = el.getAttribute("href") || "";
+        // Author profile links (/username) are not ad badges
+        if (href.startsWith("/") && !href.includes("twclid=")) continue;
+      }
+      const txt = (el.textContent || "").trim();
+      if (!txt || txt.length > 80) continue;
+      if (/^(Ad|Reklam|Promoted|Sponsorlu|Tanıtım|Gesponsert|Sponsorisé|Publicidad|Patrocinado|Sponsorizzato|Реклама|広告|プロモーション|إعلان)$/i.test(txt)) {
+        return true;
+      }
+      if (/adresinden reklam$|^promoted by |^sponsored by |^reklam:\s/i.test(txt)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function hideSponsoredXCell(cell) {
+    if (!cell || !cell.isConnected) return;
+    const target = cell.closest('[data-testid="cellInnerDiv"]') || cell;
+    if (!target.dataset.geminiAdToken) {
+      target.dataset.geminiAdToken = "xad_" + (++xAdTokenSeq);
+    }
+    if (target.dataset.geminiAdHidden !== "1") {
+      target.dataset.geminiAdHidden = "1";
+      target.style.setProperty("display", "none", "important");
+      try {
+        window.postMessage({
+          type: "GEMINI_X_VIRTUALIZER_RESIZE",
+          token: target.dataset.geminiAdToken,
+          height: 0
+        }, "*");
+      } catch (e) {}
+    }
+  }
+
+  function restoreSponsoredXCell(cell) {
+    if (!cell) return;
+    if (cell.dataset.geminiAdHidden === "1") {
+      delete cell.dataset.geminiAdHidden;
+      cell.style.removeProperty("display");
+      if (cell.dataset.geminiAdToken) {
+        try {
+          window.postMessage({
+            type: "GEMINI_X_VIRTUALIZER_RESIZE",
+            token: cell.dataset.geminiAdToken,
+            remeasure: true
+          }, "*");
+        } catch (e) {}
+      }
+    }
+  }
+
+  function scanXAds(onlyCells) {
+    if (!isX) return;
+    if (!xAdBlockEnabled) {
+      document.querySelectorAll('[data-gemini-ad-hidden="1"]').forEach(restoreSponsoredXCell);
+      return;
+    }
+    const cells = (Array.isArray(onlyCells) && onlyCells.length)
+      ? onlyCells.filter(c => c && c.isConnected)
+      : document.querySelectorAll('[data-testid="cellInnerDiv"]');
+    cells.forEach((cell) => {
+      if (isSponsoredXCell(cell)) {
+        hideSponsoredXCell(cell);
+      } else if (cell.dataset.geminiAdHidden === "1") {
+        restoreSponsoredXCell(cell);
+      }
+    });
+  }
+
+  function initXAdBlock() {
+    if (!isX || !xAdBlockEnabled) return;
+    scanXAds();
+    if (!xAdObserver && document.body) {
+      xAdObserver = new MutationObserver((mutations) => {
+        if (!xAdBlockEnabled) return;
+        const candidates = [];
+        let needFull = false;
+        for (const m of mutations) {
+          if (m.type !== "childList") continue;
+          const t = m.target && m.target.closest ? m.target.closest('[data-testid="cellInnerDiv"]') : null;
+          if (t) candidates.push(t);
+          for (const n of m.addedNodes) {
+            if (!n || n.nodeType !== Node.ELEMENT_NODE) continue;
+            if (n.matches && n.matches('[data-testid="cellInnerDiv"]')) {
+              candidates.push(n);
+            } else if (n.querySelectorAll) {
+              const found = n.querySelectorAll('[data-testid="cellInnerDiv"]');
+              if (found.length > 0 && found.length <= 15) found.forEach(c => candidates.push(c));
+              else if (found.length > 15) needFull = true;
+            }
+          }
+        }
+        if (needFull) scanXAds();
+        else if (candidates.length > 0) scanXAds(Array.from(new Set(candidates)));
+      });
+      xAdObserver.observe(document.body, { childList: true, subtree: true });
+    }
+  }
+
+  function stopXAdBlock() {
+    if (xAdObserver) {
+      xAdObserver.disconnect();
+      xAdObserver = null;
+    }
+    document.querySelectorAll('[data-gemini-ad-hidden="1"]').forEach(restoreSponsoredXCell);
   }
 
   // ==========================================
@@ -5440,7 +5723,7 @@
   }
 
   function findXVideoHostContainer(video) {
-    const vc = video.closest('[data-testid="videoComponent"]');
+    const vc = video.closest('[data-testid="videoComponent"], [data-testid="videoPlayer"], .aspect-video');
     if (vc) {
       // overflow:hidden katmanina yakin tut ki tam ekran/kart koseleriyle hizalansin
       let p = video.parentElement;
@@ -5474,7 +5757,7 @@
     const aria = (video.getAttribute("aria-label") || "").toLowerCase();
     // Sessiz dongulu GIF'leri atla
     if (/tweet_video_thumb\/|\.gif(?:\?|$)/i.test(poster) || /\bgif\b/.test(aria)) return false;
-    const inPlayer = !!video.closest('[data-testid="videoComponent"], [data-testid="videoPlayer"]');
+    const inPlayer = !!video.closest('[data-testid="videoComponent"], [data-testid="videoPlayer"], article[data-testid="tweet"], [role="dialog"]');
     if (!inPlayer) return false;
     const r = video.getBoundingClientRect();
     if (r.width > 0 && r.height > 0 && (r.width < 150 || r.height < 110)) return false;
