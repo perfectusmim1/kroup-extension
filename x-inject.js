@@ -111,7 +111,7 @@
   }
 
   function extractMediaId(url) {
-    const m = /\/(?:amplify_video|ext_tw_video|dm_video)\/(\d+)\//.exec(String(url || ""));
+    const m = /\/(?:amplify_video|ext_tw_video|dm_video|tweet_video)\/([^/?#]+?)(?:\/|\.)/.exec(String(url || ""));
     return m ? m[1] : "";
   }
 
@@ -140,10 +140,10 @@
       cacheSet(mediaId, prev);
       notifyCaptured(prev);
     } else if (/\.mp4(?:\?|$)/i.test(s)) {
-      if (!prev.mp4Url) {
-        prev.mp4Url = s;
-        cacheSet(mediaId, prev);
-      }
+      if (!prev.mp4Url) prev.mp4Url = s;
+      if (!prev.bestMp4Url) prev.bestMp4Url = s;
+      cacheSet(mediaId, prev);
+      notifyCaptured(prev);
     }
   }
 
@@ -157,17 +157,36 @@
     if (obj.video_info && Array.isArray(obj.video_info.variants)) {
       const m3u8 = obj.video_info.variants.find((v) => v && v.src || (v && v.url && /\.m3u8/i.test(v.url)));
       const m3u8Url = m3u8 ? (m3u8.src || m3u8.url) : "";
-      const mp4s = obj.video_info.variants
+      const mp4List = obj.video_info.variants
         .filter((v) => v && /\.mp4/i.test(v.url || v.src || ""))
-        .sort((a, b) => (a.bitrate || 9e9) - (b.bitrate || 9e9));
-      const lowMp4 = mp4s[0] ? (mp4s[0].url || mp4s[0].src) : "";
-      const id = extractMediaId(m3u8Url || lowMp4) || String(obj.id_str || "");
-      if (id && (m3u8Url || lowMp4)) {
-        const entry = Object.assign(videoCache.get(id) || {}, {
+        .map((v) => ({ bitrate: Number(v.bitrate) || 0, url: v.url || v.src }));
+      const ascMp4s = mp4List.slice().sort((a, b) => (a.bitrate || 9e9) - (b.bitrate || 9e9));
+      const descMp4s = mp4List.slice().sort((a, b) => b.bitrate - a.bitrate);
+      const lowMp4 = ascMp4s[0] ? ascMp4s[0].url : "";
+      const bestMp4 = descMp4s[0] ? descMp4s[0].url : "";
+      const id = extractMediaId(m3u8Url || bestMp4 || lowMp4) || String(obj.id_str || "");
+      if (id && (m3u8Url || lowMp4 || bestMp4)) {
+        const prev = videoCache.get(id) || {};
+        const entry = Object.assign(prev, {
           mediaId: id,
-          m3u8Url: m3u8Url || (videoCache.get(id)?.m3u8Url || ""),
-          mp4Url: lowMp4 || (videoCache.get(id)?.mp4Url || ""),
-          durationMs: obj.video_info.duration_millis || 0
+          m3u8Url: m3u8Url || prev.m3u8Url || "",
+          mp4Url: lowMp4 || prev.mp4Url || "",
+          bestMp4Url: bestMp4 || prev.bestMp4Url || "",
+          durationMs: obj.video_info.duration_millis || prev.durationMs || 0
+        });
+        cacheSet(id, entry);
+        notifyCaptured(entry);
+      }
+    }
+    if (typeof obj.progressive_src === "string" && /\.mp4/i.test(obj.progressive_src)) {
+      const id = extractMediaId(obj.progressive_src) || String(obj.content_id || obj.id_str || "");
+      if (id) {
+        const prev = videoCache.get(id) || {};
+        const entry = Object.assign(prev, {
+          mediaId: id,
+          m3u8Url: (typeof obj.media_asset_url === "string" && obj.media_asset_url) || prev.m3u8Url || "",
+          bestMp4Url: obj.progressive_src,
+          mp4Url: prev.mp4Url || obj.progressive_src
         });
         cacheSet(id, entry);
         notifyCaptured(entry);
@@ -176,7 +195,7 @@
     const keys = Object.keys(obj);
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
-      if (k === "legacy" || k === "extended_entities" || k === "media" || k === "result" ||
+      if (k === "legacy" || k === "extended_entities" || k === "media" || k === "media_entities2" || k === "result" ||
           k === "tweet" || k === "tweetResult" || k === "data" || k === "threaded_conversation_with_injections_v2" ||
           k === "instructions" || k === "entries" || k === "content" || k === "itemContent" ||
           k === "tweet_results" || k === "items" || k === "item") {
@@ -314,39 +333,75 @@
       if (v.type === "application/x-mpegURL" || /\.m3u8(?:\?|$)/i.test(src)) {
         if (!m3u8Url) m3u8Url = src;
       } else if (v.type === "video/mp4" || /\.mp4(?:\?|$)/i.test(src)) {
-        mp4s.push({ bitrate: Number(v.bitrate) || 9e9, src });
+        mp4s.push({ bitrate: Number(v.bitrate) || 0, src });
       }
     }
-    mp4s.sort((a, b) => a.bitrate - b.bitrate);
-    const lowMp4 = mp4s[0] ? mp4s[0].src : "";
-    const mediaId = extractMediaId(m3u8Url || lowMp4) || fallbackMediaId || "";
-    return { mediaId, m3u8Url, mp4Url: lowMp4 };
+    const asc = mp4s.slice().sort((a, b) => (a.bitrate || 9e9) - (b.bitrate || 9e9));
+    const desc = mp4s.slice().sort((a, b) => b.bitrate - a.bitrate);
+    const lowMp4 = asc[0] ? asc[0].src : "";
+    const bestMp4 = desc[0] ? desc[0].src : "";
+    const mediaId = extractMediaId(m3u8Url || bestMp4 || lowMp4) || fallbackMediaId || "";
+    return { mediaId, m3u8Url, mp4Url: lowMp4, bestMp4Url: bestMp4 };
   }
 
   function inspectReactVideoProps(videoEl) {
-    const vc = videoEl.closest('[data-testid="videoComponent"], [data-testid="videoPlayer"], .aspect-video, article[data-testid="tweet"]') || videoEl.parentElement;
-    const posterMediaId = extractMediaId(videoEl.getAttribute("poster") || "");
+    const posterUrl = videoEl.getAttribute("poster") || "";
+    const directSrc = videoEl.currentSrc || videoEl.getAttribute("src") || "";
+    const isDirectMp4 = directSrc && !directSrc.startsWith("blob:") && /\.mp4(?:\?|$)/i.test(directSrc);
+    const posterMediaId = extractMediaId(posterUrl) || (isDirectMp4 ? extractMediaId(directSrc) : "");
     const out = {
       mediaId: posterMediaId,
       tweetId: "",
       m3u8Url: "",
-      mp4Url: "",
+      mp4Url: isDirectMp4 ? directSrc : "",
+      bestMp4Url: isDirectMp4 ? directSrc : "",
       durationMs: 0,
       language: ""
     };
 
-    if (vc) {
-      const fk = Object.keys(vc).find((k) => k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$"));
-      let cur = fk ? vc[fk] : null;
-      for (let i = 0; i < 22 && cur; i++) {
+    const startNode = (videoEl.parentElement && Object.keys(videoEl.parentElement).some((k) => k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$")))
+      ? videoEl.parentElement
+      : (videoEl.closest('[data-testid="videoComponent"], [data-testid="videoPlayer"], .aspect-video, article[data-testid="tweet"]') || videoEl.parentElement);
+
+    if (startNode) {
+      const fk = Object.keys(startNode).find((k) => k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$"));
+      let cur = fk ? startNode[fk] : null;
+      for (let i = 0; i < 24 && cur; i++) {
         const p = cur.memoizedProps || cur.pendingProps;
         if (p && typeof p === "object") {
+          // New X video player props (progressiveSrc, content.mediaAssetUrl, captionLanguage)
+          if (typeof p.progressiveSrc === "string" && /\.mp4(?:\?|$)/i.test(p.progressiveSrc)) {
+            out.bestMp4Url = out.bestMp4Url || p.progressiveSrc;
+            out.mp4Url = out.mp4Url || p.progressiveSrc;
+            if (!out.mediaId) out.mediaId = extractMediaId(p.progressiveSrc);
+          }
+          if (typeof p.src === "string") {
+            if (/\.m3u8(?:\?|$)/i.test(p.src) && !out.m3u8Url) out.m3u8Url = p.src;
+            else if (/\.mp4(?:\?|$)/i.test(p.src)) {
+              if (!out.bestMp4Url) out.bestMp4Url = p.src;
+              if (!out.mp4Url) out.mp4Url = p.src;
+            }
+          }
+          if (!out.language && typeof p.captionLanguage === "string" && p.captionLanguage) {
+            out.language = p.captionLanguage;
+          }
+          if (p.content && typeof p.content === "object") {
+            if (!out.mediaId && p.content.contentId) out.mediaId = String(p.content.contentId);
+            if (!out.tweetId && p.content.tweetId) out.tweetId = String(p.content.tweetId);
+            if (!out.durationMs && p.content.durationMs) out.durationMs = Number(p.content.durationMs) || 0;
+            if (!out.m3u8Url && typeof p.content.mediaAssetUrl === "string" && /\.m3u8(?:\?|$)/i.test(p.content.mediaAssetUrl)) {
+              out.m3u8Url = p.content.mediaAssetUrl;
+            }
+          }
+
+          // Legacy X video player props
           if (Array.isArray(p.variants)) {
             const vInfo = pickVariantsInfo(p.variants, out.mediaId);
             if (vInfo) {
               if (!out.mediaId && vInfo.mediaId) out.mediaId = vInfo.mediaId;
               if (!out.m3u8Url && vInfo.m3u8Url) out.m3u8Url = vInfo.m3u8Url;
               if (!out.mp4Url && vInfo.mp4Url) out.mp4Url = vInfo.mp4Url;
+              if (!out.bestMp4Url && vInfo.bestMp4Url) out.bestMp4Url = vInfo.bestMp4Url;
             }
           }
           if (!out.tweetId && p.videoId && typeof p.videoId === "object" && p.videoId.id) {
@@ -360,9 +415,10 @@
               if (!out.mediaId && vInfo.mediaId) out.mediaId = vInfo.mediaId;
               if (!out.m3u8Url && vInfo.m3u8Url) out.m3u8Url = vInfo.m3u8Url;
               if (!out.mp4Url && vInfo.mp4Url) out.mp4Url = vInfo.mp4Url;
+              if (!out.bestMp4Url && vInfo.bestMp4Url) out.bestMp4Url = vInfo.bestMp4Url;
             }
           }
-          if (out.m3u8Url && out.tweetId) break;
+          if (out.m3u8Url && out.bestMp4Url && out.tweetId) break;
         }
         cur = cur.return;
       }
@@ -373,6 +429,7 @@
     if (cached) {
       if (!out.m3u8Url && cached.m3u8Url) out.m3u8Url = cached.m3u8Url;
       if (!out.mp4Url && cached.mp4Url) out.mp4Url = cached.mp4Url;
+      if (!out.bestMp4Url && cached.bestMp4Url) out.bestMp4Url = cached.bestMp4Url;
       if (!out.durationMs && cached.durationMs) out.durationMs = cached.durationMs;
       if (cached.subPlaylistUrl) out.subPlaylistUrl = cached.subPlaylistUrl;
       if (cached.vttUrl) out.vttUrl = cached.vttUrl;

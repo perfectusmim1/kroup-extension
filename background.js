@@ -529,6 +529,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .then((cues) => sendResponse({ success: true, cues }))
       .catch((err) => sendResponse({ success: false, error: err.message || "Video sesinden altyazı üretilemedi." }));
     return true;
+  } else if (message.action === "x-download-media") {
+    handleXDownloadMedia(message.url, message.fallbackUrl || "", message.filename || "")
+      .then((res) => sendResponse(Object.assign({ success: true }, res)))
+      .catch((err) => sendResponse({ success: false, error: err.message || "Medya indirilemedi." }));
+    return true;
   } else if (message.action === "mail-fetch") {
     handleMailFetch(!!message.forceRefresh)
       .then((res) => sendResponse(Object.assign({ success: true }, res)))
@@ -1718,6 +1723,77 @@ function uint8ToBase64Chunked(bytes) {
     binary += String.fromCharCode.apply(null, sub);
   }
   return btoa(binary);
+}
+
+function sanitizeDownloadFilename(name, fallbackExt) {
+  const cleaned = String(name || "")
+    .replace(/[<>:"/\\|?*\x00-\x1f]+/g, "_")
+    .replace(/\s+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 120);
+  if (!cleaned) return "x_media_" + Date.now() + (fallbackExt || ".bin");
+  if (fallbackExt && !/\.[a-z0-9]{2,5}$/i.test(cleaned)) {
+    return cleaned + fallbackExt;
+  }
+  return cleaned;
+}
+
+async function handleXDownloadMedia(url, fallbackUrl, filename) {
+  if (!url || !isAllowedXMediaUrl(url)) {
+    throw new Error("Geçersiz veya desteklenmeyen X medya bağlantısı.");
+  }
+  if (!chrome.downloads || typeof chrome.downloads.download !== "function") {
+    throw new Error("İndirme izni etkin değil.");
+  }
+
+  let targetUrl = url;
+  if (fallbackUrl && fallbackUrl !== url && isAllowedXMediaUrl(fallbackUrl)) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 4000);
+      try {
+        const headRes = await fetch(url, { method: "HEAD", signal: ctrl.signal });
+        if (!headRes.ok) targetUrl = fallbackUrl;
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (e) {
+      targetUrl = fallbackUrl;
+    }
+  }
+
+  let ext = ".mp4";
+  try {
+    const u = new URL(targetUrl);
+    const fmt = u.searchParams.get("format");
+    if (fmt && /^[a-z0-9]+$/i.test(fmt)) {
+      ext = "." + fmt.toLowerCase();
+    } else {
+      const m = u.pathname.match(/\.([a-z0-9]{2,5})$/i);
+      if (m) ext = "." + m[1].toLowerCase();
+      else if (u.hostname.includes("pbs.twimg.com")) ext = ".jpg";
+    }
+  } catch (e) { void e; }
+
+  const safeFilename = sanitizeDownloadFilename(filename, ext);
+  return await new Promise((resolve, reject) => {
+    chrome.downloads.download({
+      url: targetUrl,
+      filename: safeFilename,
+      conflictAction: "uniquify",
+      saveAs: false
+    }, (downloadId) => {
+      if (chrome.runtime.lastError) {
+        reject(new Error(chrome.runtime.lastError.message || "İndirme başlatılamadı."));
+        return;
+      }
+      if (!downloadId) {
+        reject(new Error("İndirme başlatılamadı."));
+        return;
+      }
+      resolve({ downloadId });
+    });
+  });
 }
 
 async function handleXVideoAudioFallback(mp4Url, targetLang) {

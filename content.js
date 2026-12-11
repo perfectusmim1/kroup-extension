@@ -80,6 +80,7 @@
   let xAutoTranslateEnabled = false;
   let xCacheEnabled = true;
   let xAdBlockEnabled = true;
+  let xMediaDownloadEnabled = true;
   let xTargetLang = "tr";
   let xUiTheme = "light";
   let piDisablerEnabled = true;
@@ -93,7 +94,7 @@
   const isGemini = window.location.hostname.includes("gemini.google.com");
 
   // Load settings from local storage
-  chrome.storage.local.get(["selectionTranslationEnabled", "selectionSearchEnabled", "searchMode", "selectionTranslateMode", "inlineTargetLang", "xTranslationEnabled", "xVideoTranslateEnabled", "xAutoTranslateEnabled", "xCacheEnabled", "xAdBlockEnabled", "xTargetLang", "piDisablerEnabled", "geminiSpeedupEnabled", "geminiHideNotebooksEnabled", "geminiHideUpgradeEnabled", "translatorTargetLang", "popupTheme", "imageTranslateBtnPos", "imageTranslateTargetLang"], (result) => {
+  chrome.storage.local.get(["selectionTranslationEnabled", "selectionSearchEnabled", "searchMode", "selectionTranslateMode", "inlineTargetLang", "xTranslationEnabled", "xVideoTranslateEnabled", "xAutoTranslateEnabled", "xCacheEnabled", "xAdBlockEnabled", "xMediaDownloadEnabled", "xTargetLang", "piDisablerEnabled", "geminiSpeedupEnabled", "geminiHideNotebooksEnabled", "geminiHideUpgradeEnabled", "translatorTargetLang", "popupTheme", "imageTranslateBtnPos", "imageTranslateTargetLang"], (result) => {
     selectionTranslationEnabled = result.selectionTranslationEnabled !== false;
     selectionSearchEnabled = result.selectionSearchEnabled !== false;
     searchMode = result.searchMode || "tab";
@@ -104,6 +105,7 @@
     xAutoTranslateEnabled = !!result.xAutoTranslateEnabled;
     xCacheEnabled = result.xCacheEnabled !== false;
     xAdBlockEnabled = result.xAdBlockEnabled !== false;
+    xMediaDownloadEnabled = result.xMediaDownloadEnabled !== false;
     xTargetLang = result.xTargetLang || "tr";
     piDisablerEnabled = result.piDisablerEnabled !== false;
     geminiSpeedupEnabled = result.geminiSpeedupEnabled !== false;
@@ -135,8 +137,11 @@
         initXTranslation();
       });
     }
-    if (isX && xVideoTranslateEnabled && typeof initXVideoSubtitles === "function") {
+    if ((xVideoTranslateEnabled || xMediaDownloadEnabled) && isX && typeof initXVideoSubtitles === "function") {
       initXVideoSubtitles();
+    }
+    if (isX && xMediaDownloadEnabled && typeof initXImageDownloader === "function") {
+      initXImageDownloader();
     }
 
     if (isGemini) {
@@ -161,15 +166,25 @@
         hideWidget();
       }
     }
-    if (changes.xVideoTranslateEnabled || changes.xTargetLang) {
-      chrome.storage.local.get(["xVideoTranslateEnabled", "xTargetLang"], (res) => {
+    if (changes.xVideoTranslateEnabled || changes.xMediaDownloadEnabled || changes.xTargetLang) {
+      chrome.storage.local.get(["xVideoTranslateEnabled", "xMediaDownloadEnabled", "xTargetLang"], (res) => {
         xVideoTranslateEnabled = res.xVideoTranslateEnabled !== false;
+        xMediaDownloadEnabled = res.xMediaDownloadEnabled !== false;
         xTargetLang = res.xTargetLang || "tr";
         if (isX && typeof stopXVideoSubtitles === "function") {
           stopXVideoSubtitles();
-          if (xVideoTranslateEnabled && typeof initXVideoSubtitles === "function") {
+          if ((xVideoTranslateEnabled || xMediaDownloadEnabled) && typeof initXVideoSubtitles === "function") {
             initXVideoSubtitles();
           }
+        }
+        if (isX && typeof stopXImageDownloader === "function") {
+          stopXImageDownloader();
+          if (xMediaDownloadEnabled && typeof initXImageDownloader === "function") {
+            initXImageDownloader();
+          }
+        }
+        if (typeof refreshImageTranslatePositions === "function") {
+          refreshImageTranslatePositions();
         }
       });
     }
@@ -4731,6 +4746,10 @@
       left: 10px;
       right: auto;
     }
+    :host(.pos-left.has-x-dl) .img-hover-btn,
+    :host(.pos-left.has-x-dl) .img-ctrl-bar {
+      top: 44px;
+    }
     .img-hover-btn {
       padding: 0 11px;
       cursor: pointer;
@@ -4801,7 +4820,7 @@
   function syncImageTranslateTheme(theme) {
     imgTheme = theme || "light";
     try {
-      document.querySelectorAll("[data-gemini-xv-embed]").forEach((el) => {
+      document.querySelectorAll("[data-gemini-xv-embed], [data-gemini-ximg-embed]").forEach((el) => {
         el.setAttribute("data-theme", imgTheme);
       });
     } catch (e) { void e; }
@@ -4813,10 +4832,17 @@
 
   function refreshImageTranslatePositions() {
     const isLeft = imageTranslateBtnPos === "left";
+    const hasXDl = isX && xMediaDownloadEnabled;
     if (imageTranslateBtnPos === "hidden") removeHoverAnchor();
-    else if (hoverState && hoverState.anchor) hoverState.anchor.classList.toggle("pos-left", isLeft);
+    else if (hoverState && hoverState.anchor) {
+      hoverState.anchor.classList.toggle("pos-left", isLeft);
+      hoverState.anchor.classList.toggle("has-x-dl", hasXDl);
+    }
     for (const st of imgStates.values()) {
-      if (st.anchor) st.anchor.classList.toggle("pos-left", isLeft);
+      if (st.anchor) {
+        st.anchor.classList.toggle("pos-left", isLeft);
+        st.anchor.classList.toggle("has-x-dl", hasXDl);
+      }
     }
   }
 
@@ -4903,7 +4929,8 @@
     anchor.setAttribute("data-gemini-img-embed", "1");
     anchor.setAttribute("data-theme", imgTheme);
     if (imageTranslateBtnPos === "left") anchor.classList.add("pos-left");
-    anchor.style.cssText = "position:absolute;display:block;pointer-events:none;z-index:2;overflow:hidden;margin:0;padding:0;border:0;";
+    if (isX && xMediaDownloadEnabled) anchor.classList.add("has-x-dl");
+    anchor.style.cssText = "position:absolute;display:block;pointer-events:none;z-index:4;overflow:hidden;margin:0;padding:0;border:0;";
     const shadow = anchor.attachShadow({ mode: "open" });
     const style = document.createElement("style");
     style.textContent = EMBED_SHADOW_CSS;
@@ -4922,7 +4949,7 @@
 
   function isEligibleImage(img) {
     if (!img || img.tagName !== "IMG" || !img.isConnected) return false;
-    if (img.closest("#gemini-translator-root, [data-gemini-img-embed]")) return false;
+    if (img.closest("#gemini-translator-root, [data-gemini-img-embed], [data-gemini-ximg-embed]")) return false;
     const src = img.currentSrc || img.src || "";
     if (!src || src.startsWith("data:image/svg")) return false;
     const r = img.getBoundingClientRect();
@@ -5387,11 +5414,21 @@
       --xv-hover: rgba(13, 148, 136, 0.94);
     }
     * { box-sizing: border-box; }
-    .xv-pill,
-    .xv-ctrl-bar {
+    .xv-top-left {
       position: absolute;
       top: 10px;
       left: 10px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      max-width: calc(100% - 20px);
+      pointer-events: none;
+      z-index: 4;
+    }
+    .xv-pill,
+    .xv-ctrl-bar {
+      position: relative;
       display: inline-flex;
       align-items: center;
       gap: 5px;
@@ -5413,6 +5450,19 @@
       padding: 0 10px;
       cursor: pointer;
       opacity: 0.86;
+      font-family: inherit;
+    }
+    .xv-pill:disabled {
+      cursor: wait;
+      opacity: 0.92;
+    }
+    .xv-pill.is-done {
+      border-color: rgba(45, 212, 191, 0.7);
+      opacity: 1;
+    }
+    .xv-pill.is-error {
+      border-color: rgba(248, 113, 113, 0.65);
+      color: #fecaca;
     }
     .xv-pill:hover {
       opacity: 1;
@@ -5500,6 +5550,8 @@
   `;
 
   const XV_CC_ICON = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M10 10a2.5 2.5 0 1 0 0 4"/><path d="M17 10a2.5 2.5 0 1 0 0 4"/></svg>';
+  const XV_DL_ICON = '<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><polyline points="7 10 12 15 17 10"/><path d="M5 20h14"/></svg>';
+  const XV_CHECK_ICON = '<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
 
   // WebVTT zaman damgasi -> milisaniye
   function parseVttTimestampMs(str) {
@@ -5750,18 +5802,107 @@
     return parent;
   }
 
-  function isEligibleXVideo(video) {
-    if (!video || video.tagName !== "VIDEO" || !video.isConnected) return false;
-    if (video.closest("#gemini-translator-root, [data-gemini-img-embed], [data-gemini-xv-embed]")) return false;
+  function isXVideoGif(video) {
     const poster = video.getAttribute("poster") || "";
     const aria = (video.getAttribute("aria-label") || "").toLowerCase();
-    // Sessiz dongulu GIF'leri atla
-    if (/tweet_video_thumb\/|\.gif(?:\?|$)/i.test(poster) || /\bgif\b/.test(aria)) return false;
+    const src = video.currentSrc || video.getAttribute("src") || "";
+    return /tweet_video_thumb\/|\.gif(?:\?|$)/i.test(poster) || /\/tweet_video\//i.test(src) || /\bgif\b/.test(aria);
+  }
+
+  function isEligibleXVideo(video) {
+    if (!video || video.tagName !== "VIDEO" || !video.isConnected) return false;
+    if (video.closest("#gemini-translator-root, [data-gemini-img-embed], [data-gemini-xv-embed], [data-gemini-ximg-embed]")) return false;
+    const isGif = isXVideoGif(video);
+    if (isGif && !xMediaDownloadEnabled) return false;
     const inPlayer = !!video.closest('[data-testid="videoComponent"], [data-testid="videoPlayer"], article[data-testid="tweet"], [role="dialog"]');
     if (!inPlayer) return false;
     const r = video.getBoundingClientRect();
     if (r.width > 0 && r.height > 0 && (r.width < 150 || r.height < 110)) return false;
     return true;
+  }
+
+  function buildXMediaFilename(el, kind, mediaId, indexSuffix) {
+    let author = "x";
+    let statusCode = "";
+    try {
+      const tweet = el && el.closest ? el.closest('article[data-testid="tweet"]') : null;
+      if (tweet) {
+        const rawAuthor = getXArticleAuthor(tweet);
+        if (rawAuthor) author = rawAuthor.replace(/^@/, "");
+        const sid = getXStatusIdFromTweet(tweet);
+        if (sid) {
+          const m = sid.match(/\/([^/]+)\/status\/(\d+)/);
+          if (m) {
+            if (!rawAuthor) author = m[1];
+            statusCode = m[2];
+          }
+        }
+      } else {
+        const m = (window.location.pathname || "").match(/\/([^/]+)\/status\/(\d+)/);
+        if (m) {
+          author = m[1];
+          statusCode = m[2];
+        }
+      }
+    } catch (e) { void e; }
+    const parts = ["X", author, statusCode || mediaId || Date.now()];
+    if (indexSuffix) parts.push(indexSuffix);
+    if (kind === "gif") parts.push("gif");
+    return parts.filter(Boolean).join("_");
+  }
+
+  async function downloadXVideo(video, btn) {
+    if (!btn || btn.disabled) return;
+    const setBtnState = (html, stateCls, disabled) => {
+      btn.disabled = !!disabled;
+      btn.classList.remove("is-done", "is-error");
+      if (stateCls) btn.classList.add(stateCls);
+      btn.innerHTML = html;
+    };
+    const resetBtn = () => setBtnState(XV_DL_ICON + "<span>İndir</span>", "", false);
+
+    setBtnState('<span class="xv-spinner"></span><span>Alınıyor...</span>', "", true);
+    try {
+      let meta = await queryXVideoMeta(video);
+      if (!meta || (!meta.bestMp4Url && !meta.mp4Url)) {
+        const pm = /\/(?:amplify_video_thumb|ext_tw_video_thumb)\/(\d+)\//.exec(video.getAttribute("poster") || "");
+        const cachedMeta = pm ? xVidMetaByMediaId.get(pm[1]) : null;
+        if (cachedMeta) meta = Object.assign({}, meta || {}, cachedMeta);
+      }
+      const directSrc = video.currentSrc || video.getAttribute("src") || "";
+      const directMp4 = (directSrc && !directSrc.startsWith("blob:") && /\.mp4(?:\?|$)/i.test(directSrc)) ? directSrc : "";
+      const dlUrl = (meta && (meta.bestMp4Url || meta.mp4Url)) || directMp4 || "";
+      if (!dlUrl) {
+        setBtnState(XV_DL_ICON + "<span>Bulunamadı</span>", "is-error", false);
+        setTimeout(resetBtn, 2000);
+        return;
+      }
+      const mediaId = (meta && meta.mediaId) || "";
+      const isGif = isXVideoGif(video);
+      const filename = buildXMediaFilename(video, isGif ? "gif" : "video", mediaId, "") + ".mp4";
+      setBtnState('<span class="xv-spinner"></span><span>İndiriliyor...</span>', "", true);
+      const res = await new Promise((resolve) => {
+        safeSendMessage({
+          action: "x-download-media",
+          url: dlUrl,
+          filename
+        }, (r) => resolve(r || { success: false, error: "İndirme başarısız." }));
+      });
+      if (res && res.success) {
+        setBtnState(XV_CHECK_ICON + "<span>İndirildi</span>", "is-done", false);
+        setTimeout(resetBtn, 1800);
+      } else {
+        setBtnState(XV_DL_ICON + "<span>Hata</span>", "is-error", false);
+        btn.title = (res && res.error) || "İndirilemedi";
+        setTimeout(() => {
+          btn.title = "Videoyu indir";
+          resetBtn();
+        }, 2200);
+      }
+    } catch (err) {
+      setBtnState(XV_DL_ICON + "<span>Hata</span>", "is-error", false);
+      setTimeout(resetBtn, 2000);
+    }
   }
 
   function updateXVideoSubtitleDisplay(video) {
@@ -5823,6 +5964,7 @@
     if (!st || !st.uiWrap) return;
     const wrap = st.uiWrap;
     wrap.innerHTML = "";
+    if (!xVideoTranslateEnabled || st.isGif) return;
 
     if (st.status === "idle") {
       const btn = document.createElement("button");
@@ -6118,7 +6260,7 @@
   }
 
   function attachXVideoOverlay(video) {
-    if (!xVideoTranslateEnabled || !isEligibleXVideo(video)) return;
+    if ((!xVideoTranslateEnabled && !xMediaDownloadEnabled) || !isEligibleXVideo(video)) return;
     if (xVidStates.has(video)) {
       const prevSt = xVidStates.get(video);
       if (prevSt.host && prevSt.host.isConnected) return;
@@ -6128,6 +6270,7 @@
     const container = findXVideoHostContainer(video);
     if (!container) return;
 
+    const isGif = isXVideoGif(video);
     const host = document.createElement("span");
     host.setAttribute("data-gemini-xv-embed", "1");
     host.setAttribute("data-theme", imgTheme);
@@ -6137,13 +6280,34 @@
     style.textContent = X_VID_SHADOW_CSS;
     shadow.appendChild(style);
 
+    const topLeft = document.createElement("div");
+    topLeft.className = "xv-top-left";
+
+    if (xMediaDownloadEnabled) {
+      const dlBtn = document.createElement("button");
+      dlBtn.type = "button";
+      dlBtn.className = "xv-pill xv-dl-btn";
+      dlBtn.title = isGif ? "GIF indir" : "Videoyu indir";
+      dlBtn.innerHTML = XV_DL_ICON + "<span>İndir</span>";
+      ["pointerdown", "mousedown"].forEach((ev) => dlBtn.addEventListener(ev, (e) => { e.preventDefault(); e.stopPropagation(); }));
+      dlBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        downloadXVideo(video, dlBtn);
+      });
+      topLeft.appendChild(dlBtn);
+    }
+
     const uiWrap = document.createElement("div");
+    uiWrap.style.cssText = "display:inline-flex;align-items:center;";
+    topLeft.appendChild(uiWrap);
+
     const subWrap = document.createElement("div");
     subWrap.className = "xv-sub-wrap";
     const subTextEl = document.createElement("div");
     subTextEl.className = "xv-sub-text";
     subWrap.appendChild(subTextEl);
-    shadow.appendChild(uiWrap);
+    shadow.appendChild(topLeft);
     shadow.appendChild(subWrap);
     container.appendChild(host);
 
@@ -6180,6 +6344,7 @@
       shadow,
       uiWrap,
       subTextEl,
+      isGif,
       status: "idle",
       cues: [],
       shown: false,
@@ -6211,7 +6376,7 @@
   }
 
   function scanXVideos() {
-    if (!isX || !xVideoTranslateEnabled) return;
+    if (!isX || (!xVideoTranslateEnabled && !xMediaDownloadEnabled)) return;
     xVidActiveVideos.forEach((v) => {
       if (!v.isConnected) detachXVideoOverlay(v);
     });
@@ -6221,7 +6386,7 @@
   }
 
   function initXVideoSubtitles() {
-    if (!isX || !xVideoTranslateEnabled) return;
+    if (!isX || (!xVideoTranslateEnabled && !xMediaDownloadEnabled)) return;
     loadXVideoCacheFromStorage();
     scanXVideos();
     if (!xVidMutationObserver && document.body) {
@@ -6256,6 +6421,334 @@
     }
     Array.from(xVidActiveVideos).forEach((v) => detachXVideoOverlay(v));
     document.querySelectorAll("[data-gemini-xv-embed]").forEach((el) => el.remove());
+  }
+
+  // ==========================================
+  // X (TWITTER) GÖRSEL İNDİRME BUTONU (SOL ÜST)
+  // ==========================================
+  const X_IMG_DL_SHADOW_CSS = `
+    :host {
+      --xid-bg: rgba(15, 20, 25, 0.80);
+      --xid-border: rgba(255, 255, 255, 0.18);
+      --xid-text: #f8fafc;
+      --xid-accent: #14b8a6;
+      --xid-hover: rgba(15, 20, 25, 0.94);
+      position: absolute;
+      display: block;
+      pointer-events: none;
+      user-select: none;
+      overflow: hidden;
+      z-index: 3;
+      font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif;
+    }
+    :host([data-theme="fresh"]) {
+      --xid-bg: rgba(13, 36, 34, 0.84);
+      --xid-border: rgba(20, 184, 166, 0.44);
+      --xid-accent: #2dd4bf;
+      --xid-hover: rgba(13, 148, 136, 0.94);
+    }
+    * { box-sizing: border-box; }
+    .ximg-dl-btn {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 28px;
+      padding: 0 10px;
+      border-radius: 999px;
+      border: 1px solid var(--xid-border);
+      background: var(--xid-bg);
+      color: var(--xid-text);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 600;
+      letter-spacing: 0.1px;
+      cursor: pointer;
+      opacity: 0.84;
+      pointer-events: auto;
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      box-shadow: 0 3px 12px rgba(0, 0, 0, 0.34);
+      transition: background 140ms ease, border-color 140ms ease, opacity 140ms ease, transform 140ms ease;
+    }
+    :host(.is-compact) .ximg-dl-btn {
+      padding: 0 8px;
+      gap: 0;
+    }
+    :host(.is-compact) .ximg-dl-btn span.ximg-label {
+      display: none;
+    }
+    .ximg-dl-btn:hover {
+      opacity: 1;
+      background: var(--xid-hover);
+      border-color: var(--xid-accent);
+    }
+    .ximg-dl-btn:active { transform: scale(0.96); }
+    .ximg-dl-btn:disabled { cursor: wait; opacity: 0.92; }
+    .ximg-dl-btn.is-done {
+      border-color: rgba(45, 212, 191, 0.72);
+      opacity: 1;
+    }
+    .ximg-dl-btn.is-error {
+      border-color: rgba(248, 113, 113, 0.65);
+      color: #fecaca;
+    }
+    .ximg-dl-btn svg { flex-shrink: 0; }
+    .ximg-spinner {
+      width: 12px;
+      height: 12px;
+      border: 2px solid rgba(255, 255, 255, 0.25);
+      border-top-color: var(--xid-accent);
+      border-radius: 50%;
+      animation: ximgSpin 650ms linear infinite;
+      flex-shrink: 0;
+    }
+    @keyframes ximgSpin { to { transform: rotate(360deg); } }
+  `;
+
+  const xImgStates = new WeakMap();
+  const xImgActiveImages = new Set();
+  let xImgMutationObserver = null;
+  let xImgScanTimer = null;
+  let xImgListenersBound = false;
+
+  function isEligibleXDownloadImage(img) {
+    if (!isX || !xMediaDownloadEnabled) return false;
+    if (!img || img.tagName !== "IMG" || !img.isConnected) return false;
+    if (img.closest("#gemini-translator-root, [data-gemini-img-embed], [data-gemini-xv-embed], [data-gemini-ximg-embed]")) return false;
+    if (img.closest('[data-testid="Tweet-User-Avatar"], .x-avatar')) return false;
+    const vidWrap = img.closest('.aspect-video, [data-testid="videoPlayer"], [data-testid="videoComponent"]');
+    if (vidWrap && vidWrap.querySelector("video")) return false;
+    if (!img.closest('article[data-testid="tweet"], [role="dialog"]')) return false;
+    const src = img.currentSrc || img.src || "";
+    if (!/^https:\/\/pbs\.twimg\.com\/media\//i.test(src)) return false;
+    const r = img.getBoundingClientRect();
+    if (r.width < 110 || r.height < 110) return false;
+    if (img.complete && (img.naturalWidth < 100 || img.naturalHeight < 100)) return false;
+    return true;
+  }
+
+  function buildXImageDownloadUrl(src) {
+    try {
+      const orig = new URL(src);
+      orig.searchParams.set("name", "orig");
+      return { url: orig.toString(), fallbackUrl: src };
+    } catch (e) {
+      return { url: src, fallbackUrl: "" };
+    }
+  }
+
+  function getXImageIndexInTweet(img) {
+    try {
+      const tweet = img.closest('article[data-testid="tweet"]');
+      if (!tweet) {
+        const m = (window.location.pathname || "").match(/\/photo\/(\d+)/);
+        return m ? m[1] : "";
+      }
+      const imgs = Array.from(tweet.querySelectorAll("img")).filter((im) => {
+        const s = im.currentSrc || im.src || "";
+        return /^https:\/\/pbs\.twimg\.com\/media\//i.test(s);
+      });
+      if (imgs.length <= 1) return "";
+      const idx = imgs.indexOf(img);
+      return idx >= 0 ? String(idx + 1) : "";
+    } catch (e) { return ""; }
+  }
+
+  function downloadXImage(img, btn) {
+    if (!btn || btn.disabled) return;
+    const src = img.currentSrc || img.src || "";
+    if (!src) return;
+    const setBtnState = (html, cls, disabled) => {
+      btn.disabled = !!disabled;
+      btn.classList.remove("is-done", "is-error");
+      if (cls) btn.classList.add(cls);
+      btn.innerHTML = html;
+    };
+    const resetBtn = () => setBtnState(XV_DL_ICON + '<span class="ximg-label">İndir</span>', "", false);
+
+    setBtnState('<span class="ximg-spinner"></span><span class="ximg-label">İndiriliyor...</span>', "", true);
+    const { url, fallbackUrl } = buildXImageDownloadUrl(src);
+    let ext = "jpg";
+    try {
+      const fmt = new URL(src).searchParams.get("format");
+      if (fmt && /^[a-z0-9]+$/i.test(fmt)) ext = fmt.toLowerCase();
+    } catch (e) { void e; }
+    const mediaMatch = src.match(/\/media\/([A-Za-z0-9_-]+)/);
+    const mediaId = mediaMatch ? mediaMatch[1] : "";
+    const idxSuffix = getXImageIndexInTweet(img);
+    const filename = buildXMediaFilename(img, "image", mediaId, idxSuffix) + "." + ext;
+
+    safeSendMessage({
+      action: "x-download-media",
+      url,
+      fallbackUrl,
+      filename
+    }, (res) => {
+      if (res && res.success) {
+        setBtnState(XV_CHECK_ICON + '<span class="ximg-label">İndirildi</span>', "is-done", false);
+        setTimeout(resetBtn, 1800);
+      } else {
+        setBtnState(XV_DL_ICON + '<span class="ximg-label">Hata</span>', "is-error", false);
+        btn.title = (res && res.error) || "Görsel indirilemedi";
+        setTimeout(() => {
+          btn.title = "Görseli indir";
+          resetBtn();
+        }, 2200);
+      }
+    });
+  }
+
+  function syncXImageOverlayBounds(img, container, anchor) {
+    syncEmbeddedAnchorBounds(img, container, anchor);
+    try {
+      const w = parseFloat(anchor.style.width) || img.getBoundingClientRect().width || 0;
+      anchor.classList.toggle("is-compact", w > 0 && w < 210);
+    } catch (e) { void e; }
+  }
+
+  function attachXImageDownloadOverlay(img) {
+    if (!isEligibleXDownloadImage(img)) return;
+    if (xImgStates.has(img)) {
+      const prev = xImgStates.get(img);
+      if (prev.anchor && prev.anchor.isConnected) {
+        syncXImageOverlayBounds(img, prev.container, prev.anchor);
+        return;
+      }
+      detachXImageDownloadOverlay(img);
+    }
+
+    const container = findImageEmbedContainer(img);
+    if (!container) return;
+
+    const anchor = document.createElement("span");
+    anchor.setAttribute("data-gemini-ximg-embed", "1");
+    anchor.setAttribute("data-theme", imgTheme);
+    anchor.style.cssText = "position:absolute;display:block;pointer-events:none;z-index:3;overflow:hidden;margin:0;padding:0;border:0;";
+    const shadow = anchor.attachShadow({ mode: "open" });
+
+    const style = document.createElement("style");
+    style.textContent = X_IMG_DL_SHADOW_CSS;
+    shadow.appendChild(style);
+
+    const dlBtn = document.createElement("button");
+    dlBtn.type = "button";
+    dlBtn.className = "ximg-dl-btn";
+    dlBtn.title = "Görseli indir";
+    dlBtn.innerHTML = XV_DL_ICON + '<span class="ximg-label">İndir</span>';
+    swallowInteractive(dlBtn);
+    dlBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      downloadXImage(img, dlBtn);
+    });
+    shadow.appendChild(dlBtn);
+    container.appendChild(anchor);
+    syncXImageOverlayBounds(img, container, anchor);
+
+    let ro = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        if (!img.isConnected || !isEligibleXDownloadImage(img)) {
+          detachXImageDownloadOverlay(img);
+          return;
+        }
+        syncXImageOverlayBounds(img, container, anchor);
+      });
+      ro.observe(img);
+      if (container !== document.body) ro.observe(container);
+    }
+
+    xImgStates.set(img, { anchor, container, shadow, ro });
+    xImgActiveImages.add(img);
+  }
+
+  function detachXImageDownloadOverlay(img) {
+    const st = xImgStates.get(img);
+    if (st) {
+      try { if (st.ro) st.ro.disconnect(); } catch (e) { void e; }
+      try { if (st.anchor) st.anchor.remove(); } catch (e) { void e; }
+      xImgStates.delete(img);
+    }
+    xImgActiveImages.delete(img);
+  }
+
+  function scanXImages() {
+    if (!isX || !xMediaDownloadEnabled) return;
+    xImgActiveImages.forEach((im) => {
+      if (!im.isConnected || !isEligibleXDownloadImage(im)) detachXImageDownloadOverlay(im);
+    });
+    document.querySelectorAll('article[data-testid="tweet"] img, [role="dialog"] img').forEach((im) => {
+      attachXImageDownloadOverlay(im);
+    });
+  }
+
+  function scheduleXImageScan() {
+    if (xImgScanTimer) return;
+    xImgScanTimer = setTimeout(() => {
+      xImgScanTimer = null;
+      scanXImages();
+    }, 100);
+  }
+
+  function onXImageLoadCapture(e) {
+    if (!isX || !xMediaDownloadEnabled) return;
+    const t = e && e.target;
+    if (t && t.tagName === "IMG") attachXImageDownloadOverlay(t);
+  }
+
+  function onXImageResize() {
+    if (!isX || !xMediaDownloadEnabled) return;
+    xImgActiveImages.forEach((im) => {
+      const st = xImgStates.get(im);
+      if (!im.isConnected || !st) detachXImageDownloadOverlay(im);
+      else syncXImageOverlayBounds(im, st.container, st.anchor);
+    });
+  }
+
+  function initXImageDownloader() {
+    if (!isX || !xMediaDownloadEnabled) return;
+    scanXImages();
+    if (!xImgListenersBound) {
+      xImgListenersBound = true;
+      document.addEventListener("load", onXImageLoadCapture, true);
+      window.addEventListener("resize", onXImageResize, { passive: true });
+    }
+    if (!xImgMutationObserver && document.body) {
+      xImgMutationObserver = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          for (const n of m.addedNodes) {
+            if (n.nodeType !== 1) continue;
+            if (n.matches && n.matches("[data-gemini-ximg-embed]")) continue;
+            if (n.tagName === "IMG" || (n.querySelector && n.querySelector("img"))) {
+              scheduleXImageScan();
+              return;
+            }
+          }
+        }
+      });
+      xImgMutationObserver.observe(document.body, { childList: true, subtree: true });
+    }
+  }
+
+  function stopXImageDownloader() {
+    if (xImgMutationObserver) {
+      xImgMutationObserver.disconnect();
+      xImgMutationObserver = null;
+    }
+    if (xImgScanTimer) {
+      clearTimeout(xImgScanTimer);
+      xImgScanTimer = null;
+    }
+    if (xImgListenersBound) {
+      xImgListenersBound = false;
+      document.removeEventListener("load", onXImageLoadCapture, true);
+      window.removeEventListener("resize", onXImageResize);
+    }
+    Array.from(xImgActiveImages).forEach((im) => detachXImageDownloadOverlay(im));
+    document.querySelectorAll("[data-gemini-ximg-embed]").forEach((el) => el.remove());
   }
 
 })();
